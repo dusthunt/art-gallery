@@ -1,0 +1,333 @@
+// Lays out the museum: which floor and room each work hangs in, and exactly
+// where on which wall. Pure geometry, no I/O, so the browser only has to draw.
+//
+// Each floor is a grid of equal rooms walked as a snake (an enfilade, like most
+// museums): the first cell is the elevator hall, each later room opens into the
+// next through one doorway. Each artist starts a new floor; an artist with more
+// than one floor's worth of rooms continues on the next. Within an artist,
+// paintings, drawings and prints get their own rooms, hung chronologically and
+// clockwise from the door you came in by.
+//
+// Coordinates are metres: x east, z south, y up. Walls are boxes, which the
+// browser uses both to draw and to keep you from walking through them.
+
+export type Work = {
+  id: string; artist: string; type: "paintings" | "drawings" | "prints";
+  title: string; year: number | null;
+  w: number; h: number;              // image size on the wall, metres
+  px: number[];                      // source pixels
+  medium: string; collection: string; dims: string; commons: string; wikidata: string;
+};
+
+export type Placed = Work & {
+  room: number;
+  x: number; y: number; z: number; rot: number;   // centre of the image, on the wall face; yaw of the wall's normal
+  frame: { kind: "painting" | "paper"; border: number; mat: number; outerW: number; outerH: number };
+  label: { x: number; y: number; z: number };
+};
+
+export type Box  = { x0: number; z0: number; x1: number; z1: number; y0: number; y1: number };
+export type Sign = { x: number; y: number; z: number; rot: number; w: number; h: number; lines: string[]; style: "title" | "door" | "list" };
+export type Room = { id: number; x0: number; z0: number; x1: number; z1: number; title: string; subtitle: string;
+                     kind: "lobby" | "hall" | "gallery"; doors: { face: Face; at: number }[];
+                     bench?: { x: number; z: number; w: number; d: number } };
+export type Floor = {
+  label: string; name: string; artist: string | null;
+  rooms: Room[]; walls: Box[]; signs: Sign[]; works: Placed[];
+  elevator: { x: number; z: number; rot: number };
+  spawn: { x: number; z: number; yaw: number };
+  size: { w: number; d: number };
+};
+export type Museum = { generatedAt?: string; height: number; floors: Floor[] };
+
+type Face = "N" | "E" | "S" | "W";
+
+export const CELL_W = 12, CELL_D = 10;    // room grid, metres (outer, wall centre to wall centre)
+export const WALL_T = 0.3, HEIGHT = 4.6;
+const COLS = 4, ROWS = 3, MAX_CELLS = COLS * ROWS;
+const DOOR_W = 2.2, DOOR_H = 3.0;
+const DOOR_MARGIN = 0.55;    // no art this close to a doorway
+const CORNER = 0.5;          // nor this close to a corner
+const LABEL_W = 0.2, LABEL_GAP = 0.07;
+
+const FACES: Face[] = ["N", "E", "S", "W"];   // clockwise, seen from above with north up
+// Rotation (yaw) that turns a plane's +z normal into the room-facing normal of each wall.
+const FACE_ROT: Record<Face, number> = { N: 0, E: -Math.PI / 2, S: Math.PI, W: Math.PI / 2 };
+
+const TYPE_LABEL = { paintings: "Paintings", drawings: "Drawings", prints: "Prints" };
+const ROMAN = ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV", "XV", "XVI"];
+
+function cellPos(i: number): [number, number] {
+  const row = Math.floor(i / COLS), k = i % COLS;
+  return [row % 2 === 0 ? k : COLS - 1 - k, row];
+}
+
+function faceToward(a: number, b: number): Face {
+  const [ac, ar] = cellPos(a), [bc, br] = cellPos(b);
+  if (bc > ac) return "E"; if (bc < ac) return "W";
+  return br > ar ? "S" : "N";
+}
+
+function inner(i: number) {
+  const [c, r] = cellPos(i);
+  return { x0: c * CELL_W + WALL_T / 2, z0: r * CELL_D + WALL_T / 2,
+           x1: (c + 1) * CELL_W - WALL_T / 2, z1: (r + 1) * CELL_D - WALL_T / 2 };
+}
+
+// A wall face: where it starts, which way it runs (left to right for someone facing it), its length.
+function face(rect: ReturnType<typeof inner>, f: Face) {
+  switch (f) {
+    case "N": return { sx: rect.x0, sz: rect.z0, dx: 1,  dz: 0,  len: rect.x1 - rect.x0 };
+    case "E": return { sx: rect.x1, sz: rect.z0, dx: 0,  dz: 1,  len: rect.z1 - rect.z0 };
+    case "S": return { sx: rect.x1, sz: rect.z1, dx: -1, dz: 0,  len: rect.x1 - rect.x0 };
+    case "W": return { sx: rect.x0, sz: rect.z1, dx: 0,  dz: -1, len: rect.z1 - rect.z0 };
+  }
+}
+
+function frameFor(w: Work): Placed["frame"] {
+  const long = Math.max(w.w, w.h);
+  if (w.type === "paintings") {
+    const border = Math.min(0.12, Math.max(0.035, 0.03 + 0.035 * long));
+    return { kind: "painting", border, mat: 0, outerW: w.w + 2 * border, outerH: w.h + 2 * border };
+  }
+  const mat = Math.min(0.12, Math.max(0.05, 0.04 + 0.12 * long)), border = 0.022;
+  return { kind: "paper", border, mat, outerW: w.w + 2 * (mat + border), outerH: w.h + 2 * (mat + border) };
+}
+
+const footprint = (f: Placed["frame"]) => f.outerW + LABEL_GAP + LABEL_W;
+const yearSpan = (ws: Work[]) => {
+  const ys = ws.map(w => w.year).filter((y): y is number => y != null);
+  if (!ys.length) return "";
+  const a = Math.min(...ys), b = Math.max(...ys);
+  return a === b ? `${a}` : `${a}–${b}`;
+};
+
+export function layoutMuseum(works: Work[], artists: { name: string; life: string }[], featuredTitle = "Two Chained Monkeys"): Museum {
+  const floors: Floor[] = [];
+
+  // ── Floor scaffolding ──
+  type Draft = { floor: Floor; cells: number; roomFaces: Map<number, { entry?: Face; exit?: Face }> };
+
+  function newFloor(name: string, artist: string | null, label: string): Draft {
+    const floor: Floor = { label, name, artist, rooms: [], walls: [], signs: [], works: [],
+      elevator: { x: 0, z: 0, rot: 0 }, spawn: { x: 0, z: 0, yaw: 0 }, size: { w: 0, d: 0 } };
+    floors.push(floor);
+    return { floor, cells: 0, roomFaces: new Map() };
+  }
+
+  function addRoom(d: Draft, kind: Room["kind"], title: string, subtitle = ""): Room | null {
+    if (d.cells >= MAX_CELLS) return null;
+    const i = d.cells++;
+    const room: Room = { id: i, ...inner(i), title, subtitle, kind, doors: [] };
+    const faces: { entry?: Face; exit?: Face } = {};
+    if (i > 0) faces.entry = faceToward(i, i - 1);
+    // Assume a way on; finishFloor() removes it from the floor's last room.
+    if (i < MAX_CELLS - 1) faces.exit = faceToward(i, i + 1);
+    d.roomFaces.set(i, faces);
+    d.floor.rooms.push(room);
+    return room;
+  }
+
+  // Wall stretches free for art: each face minus corners and doorways.
+  function pieces(d: Draft, room: Room) {
+    const faces = d.roomFaces.get(room.id)!;
+    const doorFaces = [faces.entry, faces.exit].filter(Boolean) as Face[];
+    const start = faces.entry ? (FACES.indexOf(faces.entry) + 1) % 4 : 0;
+    const out: { f: Face; a: number; b: number }[] = [];
+    for (let k = 0; k < 4; k++) {
+      const f = FACES[(start + k) % 4];
+      const { len } = face(room, f);
+      if (doorFaces.includes(f)) {
+        out.push({ f, a: CORNER, b: len / 2 - DOOR_W / 2 - DOOR_MARGIN });
+        out.push({ f, a: len / 2 + DOOR_W / 2 + DOOR_MARGIN, b: len - CORNER });
+      } else out.push({ f, a: CORNER, b: len - CORNER });
+    }
+    return out;
+  }
+
+  function hang(floor: Floor, room: Room, w: Work, fr: Placed["frame"], f: Face, at: number) {
+    const fc = face(room, f);
+    const x = fc.sx + fc.dx * at, z = fc.sz + fc.dz * at;
+    const y = Math.min(HEIGHT - 0.45 - fr.outerH / 2, Math.max(1.5, fr.outerH / 2 + 0.55));
+    const la = at + fr.outerW / 2 + LABEL_GAP + LABEL_W / 2;
+    floor.works.push({ ...w, room: room.id, x, y, z, rot: FACE_ROT[f], frame: fr,
+      label: { x: fc.sx + fc.dx * la, y: Math.min(1.3, y), z: fc.sz + fc.dz * la } });
+  }
+
+  // Fill one room from the queue, chronologically and clockwise. Returns how many were hung.
+  function fillRoom(d: Draft, room: Room, queue: Work[]): number {
+    const paper = queue[0]?.type !== "paintings";
+    const minGap = paper ? 0.3 : 0.55, maxGap = paper ? 0.9 : 1.8;
+    let hungCount = 0;
+    const ps = pieces(d, room);
+    for (const p of ps) {
+      const L = p.b - p.a;
+      const take: { w: Work; fr: Placed["frame"] }[] = [];
+      let used = 0;
+      while (queue.length) {
+        const fr = frameFor(queue[0]);
+        const need = footprint(fr) + (take.length ? minGap : 0);
+        if (used + need > L) break;
+        take.push({ w: queue.shift()!, fr });
+        used += need;
+      }
+      if (!take.length) continue;
+      const total = take.reduce((a, t) => a + footprint(t.fr), 0);
+      let gap = (L - total) / (take.length + 1), lead = gap;
+      if (gap > maxGap) { gap = maxGap; lead = (L - total - gap * (take.length - 1)) / 2; }
+      let cur = p.a + lead;
+      for (const t of take) {
+        hang(d.floor, room, t.w, t.fr, p.f, cur + t.fr.outerW / 2);
+        cur += footprint(t.fr) + gap;
+      }
+      hungCount += take.length;
+    }
+    // A work too wide for any stretch of a fresh room: shrink it onto the longest one.
+    if (hungCount === 0 && queue.length) {
+      const w = queue.shift()!, longest = ps.reduce((a, b) => (b.b - b.a > a.b - a.a ? b : a));
+      const s = (longest.b - longest.a - LABEL_W - LABEL_GAP - 0.4) / frameFor(w).outerW;
+      const small = { ...w, w: w.w * s, h: w.h * s };
+      const fr = frameFor(small);
+      hang(d.floor, room, small, fr, longest.f, (longest.a + longest.b) / 2 - (LABEL_GAP + LABEL_W) / 2);
+      hungCount = 1;
+    }
+    return hungCount;
+  }
+
+  function finishFloor(d: Draft) {
+    const { floor } = d;
+    const n = d.cells;
+    // The last room has nowhere to lead.
+    const last = d.roomFaces.get(n - 1);
+    if (last) delete last.exit;
+    for (const room of floor.rooms) {
+      const f = d.roomFaces.get(room.id)!;
+      room.doors = [f.entry, f.exit].filter(Boolean).map(face => ({ face: face as Face, at: 0.5 }));
+    }
+
+    // Walls: every grid edge of an occupied cell, once, with a doorway between consecutive rooms.
+    const occupied = new Map<string, number>();
+    for (let i = 0; i < n; i++) occupied.set(cellPos(i).join(","), i);
+    const seen = new Set<string>();
+    const T = WALL_T;
+    for (let i = 0; i < n; i++) {
+      const [c, r] = cellPos(i);
+      const edges: { key: string; nb: [number, number]; vertical: boolean; at: number; from: number; to: number }[] = [
+        { key: `v${c},${r}`,     nb: [c - 1, r], vertical: true,  at: c * CELL_W,       from: r * CELL_D, to: (r + 1) * CELL_D },
+        { key: `v${c + 1},${r}`, nb: [c + 1, r], vertical: true,  at: (c + 1) * CELL_W, from: r * CELL_D, to: (r + 1) * CELL_D },
+        { key: `h${c},${r}`,     nb: [c, r - 1], vertical: false, at: r * CELL_D,       from: c * CELL_W, to: (c + 1) * CELL_W },
+        { key: `h${c},${r + 1}`, nb: [c, r + 1], vertical: false, at: (r + 1) * CELL_D, from: c * CELL_W, to: (c + 1) * CELL_W },
+      ];
+      for (const e of edges) {
+        if (seen.has(e.key)) continue;
+        seen.add(e.key);
+        const j = occupied.get(e.nb.join(","));
+        const door = j != null && Math.abs(j - i) === 1;
+        const box = (a: number, b: number, y0 = 0, y1 = HEIGHT): Box => e.vertical
+          ? { x0: e.at - T / 2, x1: e.at + T / 2, z0: a, z1: b, y0, y1 }
+          : { x0: a, x1: b, z0: e.at - T / 2, z1: e.at + T / 2, y0, y1 };
+        const a = e.from - T / 2, b = e.to + T / 2, mid = (e.from + e.to) / 2;
+        if (!door) { floor.walls.push(box(a, b)); continue; }
+        floor.walls.push(box(a, mid - DOOR_W / 2), box(mid + DOOR_W / 2, b), box(mid - DOOR_W / 2, mid + DOOR_W / 2, DOOR_H, HEIGHT));
+        // Above the doorway, on each side: the name of the room it leads into.
+        for (const [from, to] of [[i, j!], [j!, i]]) {
+          const target = floor.rooms[to];
+          const fFace = faceToward(from, to);
+          const fc = face(floor.rooms[from], fFace);
+          floor.signs.push({ x: fc.sx + fc.dx * fc.len / 2, y: DOOR_H + 0.42, z: fc.sz + fc.dz * fc.len / 2,
+            rot: FACE_ROT[fFace], w: 3.0, h: 0.5, style: "door",
+            lines: [target.kind === "gallery" ? `${target.id} · ${target.title}` : target.title, target.subtitle] });
+        }
+      }
+    }
+    floor.size = { w: COLS * CELL_W, d: Math.ceil(n / COLS) * CELL_D };
+  }
+
+  // The elevator sits on the hall's west wall (always an outside wall); you arrive facing east.
+  function elevatorHall(d: Draft, title: string, lines: string[], list: string[] | null) {
+    const hall = addRoom(d, d.floor.label === "G" ? "lobby" : "hall", d.floor.label === "G" ? "Lobby" : "Elevator hall")!;
+    const midZ = (hall.z0 + hall.z1) / 2;
+    d.floor.elevator = { x: hall.x0, z: midZ, rot: FACE_ROT.W };
+    d.floor.spawn = { x: hall.x0 + 1.8, z: midZ, yaw: -Math.PI / 2 };
+    const n = face(hall, "N");
+    d.floor.signs.push({ x: n.sx + n.len / 2, y: 2.25, z: n.sz, rot: FACE_ROT.N, w: 7, h: 2.2, style: "title", lines: [title, ...lines] });
+    if (list) {
+      const s = face(hall, "S");
+      d.floor.signs.push({ x: s.sx - s.len / 2, y: 1.9, z: s.sz, rot: FACE_ROT.S, w: 4.6, h: 2.6, style: "list", lines: list });
+    }
+    return hall;
+  }
+
+  // ── Lobby ──
+  const lobby = newFloor("Lobby", null, "G");
+  const floorOf = new Map<string, string[]>();   // filled in below; the lobby directory is written at the end
+  const lobbyHall = elevatorHall(lobby, "The Collection", ["Paintings, drawings and prints", "", "Take the elevator to the galleries"], null);
+  const featured = works.find(w => w.title === featuredTitle);
+  if (featured) {
+    // Hung alone, centred on the south wall, larger-than-life is not the point: real size.
+    const fr = frameFor(featured);
+    const s = face(lobbyHall, "S");
+    hang(lobby.floor, lobbyHall, featured, fr, "S", s.len / 2);
+  }
+
+  // ── Galleries ──
+  let label = 1;
+  for (const { name, life } of artists) {
+    const mine = works.filter(w => w.artist === name);
+    if (!mine.length) continue;
+    const startLabel = label;
+    let d = newFloor(name, name, String(label++));
+    const groups = (["paintings", "drawings", "prints"] as const)
+      .map(t => mine.filter(w => w.type === t).sort((a, b) => (a.year ?? 9999) - (b.year ?? 9999) || a.title.localeCompare(b.title)))
+      .filter(g => g.length);
+    const hallLines = (cont: boolean) => [life ? `${life}` : "", cont ? "continued" : `${mine.length} works`];
+    elevatorHall(d, name, hallLines(false), null);
+    const drafts = [d];
+    for (const group of groups) {
+      const queue = [...group];
+      let n = 0;
+      while (queue.length) {
+        let room = addRoom(d, "gallery", "");
+        if (!room) {
+          finishFloor(d);
+          d = newFloor(`${name} (continued)`, name, String(label++));
+          drafts.push(d);
+          elevatorHall(d, name, hallLines(true), null);
+          room = addRoom(d, "gallery", "")!;
+        }
+        const before = d.floor.works.length;
+        fillRoom(d, room, queue);
+        n++;
+        const hung = d.floor.works.slice(before);
+        room.title = TYPE_LABEL[group[0].type] + (group.length > hung.length || n > 1 ? ` ${ROMAN[n] ?? n}` : "");
+        room.subtitle = yearSpan(hung);
+        if (group[0].type === "paintings") {
+          room.bench = { x: (room.x0 + room.x1) / 2, z: (room.z0 + room.z1) / 2, w: 2.2, d: 0.55 };
+        }
+      }
+    }
+    finishFloor(d);
+    // Each hall lists the rooms on its floor.
+    for (const dr of drafts) {
+      const hall = dr.floor.signs.find(s => s.style === "title")!;
+      hall.lines.push(`Floor ${dr.floor.label}`);
+      const list = dr.floor.rooms.filter(r => r.kind === "gallery").map(r => `${r.id}   ${r.title}${r.subtitle ? `  ·  ${r.subtitle}` : ""}`);
+      const hallRoom = dr.floor.rooms[0];
+      const s = face(hallRoom, "S");
+      dr.floor.signs.push({ x: s.sx - s.len / 2, y: 1.9, z: s.sz, rot: FACE_ROT.S, w: 4.6, h: 2.6, style: "list",
+        lines: ["On this floor", "", ...list] });
+    }
+    floorOf.set(name, [String(startLabel), String(label - 1)]);
+  }
+  finishFloor(lobby);
+
+  // Lobby directory, on the east wall.
+  const e = face(lobbyHall, "E");
+  lobby.floor.signs.push({ x: e.sx, y: 1.95, z: e.sz + e.len / 2, rot: FACE_ROT.E, w: 5.2, h: 2.8, style: "list",
+    lines: ["Directory", "", ...artists.filter(a => floorOf.has(a.name)).map(a => {
+      const [f0, f1] = floorOf.get(a.name)!;
+      return `${f0 === f1 ? `Floor ${f0}` : `Floors ${f0}–${f1}`}    ${a.name}${a.life ? `  (${a.life})` : ""}`;
+    })] });
+
+  return { height: HEIGHT, floors };
+}

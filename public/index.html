@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>The Collection</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">
+    { "imports": {
+      "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+      "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+    } }
+  </script>
+</head>
+<body>
+  <canvas id="view"></canvas>
+
+  <!-- Always-on HUD -->
+  <div id="hud">
+    <div id="where"><span id="where-floor"></span><span id="where-room"></span></div>
+    <div id="hud-buttons">
+      <button id="btn-map" title="Map (M)">Map</button>
+      <button id="btn-floors" title="Elevator (F)">Floors</button>
+    </div>
+    <div id="crosshair"></div>
+    <div id="hint"></div>
+    <div id="stick"><div id="stick-knob"></div></div>
+  </div>
+
+  <!-- Entry screen -->
+  <div id="intro" class="overlay">
+    <div class="card">
+      <h1>The Collection</h1>
+      <p class="sub" id="intro-sub">Loading…</p>
+      <button id="enter" disabled>Enter</button>
+      <div class="help desktop-only">
+        <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> walk · <kbd>Shift</kbd> walk faster · mouse to look</div>
+        <div>Click a work to look closer · <kbd>M</kbd> map · <kbd>F</kbd> floors · <kbd>Esc</kbd> release the mouse</div>
+      </div>
+      <div class="help touch-only">
+        <div>Left thumb to walk, right thumb to look</div>
+        <div>Tap a work to look closer</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Close-up viewer -->
+  <div id="viewer" class="overlay" hidden>
+    <div id="viewer-stage"><img id="viewer-img" alt=""></div>
+    <div id="viewer-info">
+      <div id="viewer-title"></div>
+      <div id="viewer-meta"></div>
+      <div id="viewer-links"></div>
+    </div>
+    <button class="close" id="viewer-close" aria-label="Close">×</button>
+    <button class="nav prev" id="viewer-prev" aria-label="Previous">‹</button>
+    <button class="nav next" id="viewer-next" aria-label="Next">›</button>
+  </div>
+
+  <!-- Map -->
+  <div id="map" class="overlay" hidden>
+    <div class="panel">
+      <div class="panel-head">
+        <div id="map-tabs"></div>
+        <button class="close" id="map-close" aria-label="Close">×</button>
+      </div>
+      <canvas id="map-canvas"></canvas>
+      <div class="panel-foot">Click a room to walk straight there</div>
+    </div>
+  </div>
+
+  <!-- Elevator -->
+  <div id="floors" class="overlay" hidden>
+    <div class="panel narrow">
+      <div class="panel-head"><h2>Elevator</h2><button class="close" id="floors-close" aria-label="Close">×</button></div>
+      <div id="floors-list"></div>
+    </div>
+  </div>
+
+  <div id="fade"></div>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
