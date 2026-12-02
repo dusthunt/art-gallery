@@ -4,6 +4,7 @@
 
 import * as THREE from "three";
 import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { createGarden, MOON_DIR, MOON_COLOR } from "./garden.js";
 
 const $ = (id) => document.getElementById(id);
 const TOUCH = matchMedia("(pointer: coarse)").matches;
@@ -13,29 +14,76 @@ const EYE = 1.62, RADIUS = 0.3, WALK = 1.7, RUN = 3.6;
 const REACH_ART = 7, REACH_ELEVATOR = 4.5;
 const ART_TINT = 0xf3e6cf;          // warm, slightly dimmed: works lit by incandescent spots
 const NEAR_M = 10, FAR_M = 34, DROP_M = 15, UNLOAD_M = 46;   // texture streaming distances
+const CELL_W = 12, CELL_D = 10, WALL_T = 0.3;                // as in layout.ts
 
 // ── Renderer ─────────────────────────────────────────────────────────────────
 
 const renderer = new THREE.WebGLRenderer({ canvas: $("view"), antialias: true, powerPreference: "high-performance" });
-renderer.setPixelRatio(Math.min(devicePixelRatio, TOUCH ? 1.5 : 2));
+const MAX_PR = Math.min(devicePixelRatio, TOUCH ? 1.5 : 2), MIN_PR = 0.75;
+let pixelRatio = MAX_PR;
+renderer.setPixelRatio(pixelRatio);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false;     // nothing that casts a shadow ever moves: drawn once per floor
+renderer.autoClear = false;
 const ANISO = renderer.capabilities.getMaxAnisotropy();
 
+// Two scenes: the garden outside, then the gallery over it. Only the windows let the garden show.
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x060504);
 scene.fog = new THREE.Fog(0x060504, 16, 52);
+const garden = createGarden(renderer, { touch: TOUCH });
 const camera = new THREE.PerspectiveCamera(TOUCH ? 74 : 66, 1, 0.05, 160);
 camera.rotation.order = "YXZ";
 
+let pxScale = 800;     // pixels per metre at 1 m away, for glows sized in metres
 function resize() {
   renderer.setSize(innerWidth, innerHeight, false);
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
+  pxScale = (innerHeight * renderer.getPixelRatio()) / (2 * Math.tan((camera.fov * Math.PI) / 360));
 }
 addEventListener("resize", resize);
 resize();
+
+// Adaptive resolution: when most frames over ~1.5 s come in slower than 45 fps, draw a quarter
+// fewer pixels per CSS pixel (2 → 1.75 → … → 0.75). It never steps back up within a visit, since
+// with vsync a fast frame and a barely-fast-enough one look the same from here.
+let adaptFrom = 0, adaptN = 0, adaptSlow = 0;
+function adapt(now, ms) {
+  if (now < adaptFrom || document.hidden || ms > 250) return;   // settling after a floor build, or a stall
+  adaptN++;
+  if (ms > 22) adaptSlow++;
+  if (adaptN < 90) return;
+  if (adaptSlow > 60 && pixelRatio > MIN_PR) {
+    pixelRatio = Math.max(MIN_PR, pixelRatio - 0.25);
+    renderer.setPixelRatio(pixelRatio);
+    resize();
+    adaptFrom = now + 500;
+  }
+  adaptN = adaptSlow = 0;
+}
+
+// Shadows are drawn on the first frame after a floor is built (each scene keeps its own).
+let shadowsDirty = { garden: true, gallery: true };
+const frustum = new THREE.Frustum(), projView = new THREE.Matrix4();
+let windowBoxes = [];
+function render() {
+  renderer.clear();
+  camera.updateMatrixWorld();
+  projView.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  frustum.setFromProjectionMatrix(projView);
+  if (windowBoxes.some(b => frustum.intersectsBox(b))) {
+    renderer.shadowMap.needsUpdate = shadowsDirty.garden;
+    shadowsDirty.garden = false;
+    renderer.render(garden.scene, camera);
+  }
+  renderer.shadowMap.needsUpdate = shadowsDirty.gallery;
+  shadowsDirty.gallery = false;
+  renderer.render(scene, camera);
+}
 
 // ── Materials and procedural textures ────────────────────────────────────────
 
@@ -79,58 +127,144 @@ const woodTex = canvasTex(1024, 1024, (g, W, H) => {
 });
 woodTex.wrapS = woodTex.wrapT = THREE.RepeatWrapping;
 
-// Soft pool of light thrown on the wall around each work.
-const washTex = canvasTex(256, 256, (g, W) => {
-  const grad = g.createRadialGradient(W / 2, W / 2, 0, W / 2, W / 2, W / 2);
-  grad.addColorStop(0, "rgba(255,255,255,1)");
-  grad.addColorStop(0.45, "rgba(255,255,255,0.55)");
-  grad.addColorStop(1, "rgba(255,255,255,0)");
-  g.fillStyle = grad;
-  g.fillRect(0, 0, W, W);
-}, false);
-
-// The same light from a run of track lights: a band along a closely hung wall.
-const bandTex = canvasTex(512, 256, (g, W, H) => {
+// Soft pool of light thrown on the wall around each work by a spot overhead: brightest a
+// little above centre, with a crisper upper edge (the scallop a ceiling spot draws) and a
+// long soft fall-off below.
+const washTex = canvasTex(256, 256, (g, W, H) => {
   const img = g.createImageData(W, H);
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-    const v = Math.exp(-(((y - H / 2) / (H * 0.22)) ** 2));
-    const e = Math.min(1, x / (W * 0.12), (W - x) / (W * 0.12));
-    const a = v * (e * e * (3 - 2 * e));
+    const u = (x / W - 0.5) * 2, v = (y / H - 0.42) * 2;       // v < 0 is up
+    const r = Math.hypot(u, v < 0 ? v * 1.35 : v * 0.82);
+    const a = Math.max(0, 1 - r) ** 1.6;
     const i = (y * W + x) * 4;
     img.data[i] = img.data[i + 1] = img.data[i + 2] = 255; img.data[i + 3] = Math.round(a * 255);
   }
   g.putImageData(img, 0, 0);
 }, false);
 
+// The same light from a run of track lights: a band along a closely hung wall.
+const bandTex = canvasTex(512, 256, (g, W, H) => {
+  const img = g.createImageData(W, H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    const t = (y - H * 0.46) / (H * (y < H * 0.46 ? 0.17 : 0.27));
+    const v = Math.exp(-t * t);
+    const e = Math.min(1, x / (W * 0.12), (W - x) / (W * 0.12));
+    const a = v * (e * e * (3 - 2 * e)) * (0.9 + 0.1 * Math.cos((x / W) * Math.PI * 14));   // a ripple where the spots overlap
+    const i = (y * W + x) * 4;
+    img.data[i] = img.data[i + 1] = img.data[i + 2] = 255; img.data[i + 3] = Math.round(a * 255);
+  }
+  g.putImageData(img, 0, 0);
+}, false);
+
+// A frame's shadow on the wall: a soft rectangle, its blur set by the drawn size.
+const shadowTex = canvasTex(256, 256, (g, W, H) => {
+  g.filter = "blur(14px)";
+  g.fillStyle = "#000";
+  g.fillRect(W * 0.16, H * 0.16, W * 0.68, H * 0.68);
+}, false);
+
+// Where two surfaces meet, less light reaches: a strip that fades from dark at the seam.
+const seamTex = canvasTex(4, 128, (g, W, H) => {
+  const grad = g.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "rgba(0,0,0,1)"); grad.addColorStop(0.35, "rgba(0,0,0,0.45)"); grad.addColorStop(1, "rgba(0,0,0,0)");
+  g.fillStyle = grad; g.fillRect(0, 0, W, H);
+}, false);
+
+// The ceiling diffuser: lit glass, brightest at its heart, dimming toward a dark frame.
+const diffuserTex = canvasTex(256, 192, (g, W, H) => {
+  const grad = g.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, W * 0.62);
+  grad.addColorStop(0, "#a88a64"); grad.addColorStop(1, "#5e4932");
+  g.fillStyle = "#2a2018"; g.fillRect(0, 0, W, H);
+  g.fillStyle = grad; g.fillRect(5, 5, W - 10, H - 10);
+  g.strokeStyle = "rgba(40,30,22,0.35)"; g.lineWidth = 1.5;     // the lay-light's glazing bars
+  for (let k = 1; k < 6; k++) { g.beginPath(); g.moveTo((W * k) / 6, 5); g.lineTo((W * k) / 6, H - 5); g.stroke(); }
+  for (let k = 1; k < 4; k++) { g.beginPath(); g.moveTo(5, (H * k) / 4); g.lineTo(W - 5, (H * k) / 4); g.stroke(); }
+});
+
 const M = {
   wall:    new THREE.MeshStandardMaterial({ color: 0x2e2622, roughness: 0.94 }),
   ceiling: new THREE.MeshStandardMaterial({ color: 0x1a1512, roughness: 1 }),
-  floor:   new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.62, color: 0x9e8d80 }),
+  // Oiled oak under a satin finish: a soft sheen that picks up the windows and the lit walls.
+  floor:   new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.6, color: 0xa89584, envMapIntensity: 1.4 }),
   base:    new THREE.MeshStandardMaterial({ color: 0x14100d, roughness: 0.55 }),
-  gilt:    new THREE.MeshStandardMaterial({ color: 0x584327, metalness: 0.55, roughness: 0.52 }),
+  gilt:    new THREE.MeshStandardMaterial({ color: 0x5a4329, metalness: 0.75, roughness: 0.46, envMapIntensity: 0.6 }),
   black:   new THREE.MeshStandardMaterial({ color: 0x100d0b, roughness: 0.45 }),
+  bronze:  new THREE.MeshStandardMaterial({ color: 0x2b241d, metalness: 0.65, roughness: 0.48 }),
+  sill:    new THREE.MeshStandardMaterial({ color: 0x5e574f, roughness: 0.62 }),
+  glass:   new THREE.MeshStandardMaterial({ color: 0x0c1218, roughness: 0.04, metalness: 0, transparent: true, opacity: 0.16,
+                                            envMapIntensity: 1.1, depthWrite: false }),
+  fixture: new THREE.MeshStandardMaterial({ color: 0x141210, metalness: 0.5, roughness: 0.5 }),
+  lens:    new THREE.MeshBasicMaterial({ color: 0xffe2b8 }),
+  frameShadow: new THREE.MeshBasicMaterial({ map: shadowTex, color: 0x000000, transparent: true, opacity: 0.62, depthWrite: false,
+                                             polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 }),
+  seam:    new THREE.MeshBasicMaterial({ map: seamTex, color: 0x000000, transparent: true, opacity: 0.55, depthWrite: false,
+                                         polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }),
   mat:     new THREE.MeshBasicMaterial({ color: 0xbdb19a }),
-  bench:   new THREE.MeshStandardMaterial({ color: 0x2b1c13, roughness: 0.6 }),
+  bench:   new THREE.MeshStandardMaterial({ color: 0x22160f, roughness: 0.72 }),
   benchLeg:new THREE.MeshStandardMaterial({ color: 0x0e0c0a, metalness: 0.6, roughness: 0.4 }),
   steel:   new THREE.MeshStandardMaterial({ color: 0x6a6258, metalness: 0.85, roughness: 0.32 }),
   steelDk: new THREE.MeshStandardMaterial({ color: 0x2a2622, metalness: 0.7, roughness: 0.5 }),
   button:  new THREE.MeshBasicMaterial({ color: 0xffc27a }),
-  diffuser:new THREE.MeshBasicMaterial({ color: 0x6b5238 }),
-  wash:    new THREE.MeshBasicMaterial({ map: washTex, color: 0xffc98e, transparent: true, opacity: 0.4,
+  diffuser:new THREE.MeshBasicMaterial({ map: diffuserTex }),
+  wash:    new THREE.MeshBasicMaterial({ map: washTex, color: 0xffc98e, transparent: true, opacity: 0.46,
                                          blending: THREE.AdditiveBlending, depthWrite: false }),
-  band:    new THREE.MeshBasicMaterial({ map: bandTex, color: 0xffc98e, transparent: true, opacity: 0.36,
+  band:    new THREE.MeshBasicMaterial({ map: bandTex, color: 0xffc98e, transparent: true, opacity: 0.4,
                                          blending: THREE.AdditiveBlending, depthWrite: false }),
   label:   new THREE.MeshBasicMaterial({ color: 0x8f8676 }),
 };
 
-// ── Lights: a dim warm fill, plus a few lamps that follow you room to room ───
+// ── Lights ───────────────────────────────────────────────────────────────────
+//
+// The art is lit by its own spots (the washes on the wall). The room around it gets:
+//  - a faint warm fill, and reflections of a dim, warm room (an environment map), so
+//    gilt and steel and the floor's finish have something to catch;
+//  - the ceiling's diffuser as a real area light: soft, falling off down the walls, with a
+//    long glossy streak on the floor; the rooms either side get theirs so doorways glow;
+//  - a few low warm lamps for the spill of the track lights on the walls;
+//  - the moon, through the windows, the one light with shadows: the glazing bars draw on the floor.
 
-scene.add(new THREE.HemisphereLight(0xffdcb0, 0x24180e, 1.6));
-const lamps = Array.from({ length: 6 }, () => {
+scene.add(new THREE.HemisphereLight(0xffdcb0, 0x24180e, 1.0));
+scene.environment = (() => {
+  const env = new THREE.Scene();
+  const box = new THREE.Mesh(new THREE.BoxGeometry(12, 4.6, 10), new THREE.MeshBasicMaterial({ color: 0x1c1510, side: THREE.BackSide }));
+  box.position.y = 2.3;
+  env.add(box);
+  const panel = (w, h, color, x, y, z, ry, rx = 0) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide }));
+    m.position.set(x, y, z); m.rotation.set(rx, ry, 0);
+    env.add(m);
+  };
+  panel(4.2, 3, 0xffd2a0, 0, 4.55, 0, 0, Math.PI / 2);           // the diffuser
+  for (const x of [-4, -1.3, 1.3, 4]) panel(0.9, 1.1, 0xc99a68, x, 1.7, -4.95, 0);   // lit works
+  for (const z of [-2.5, 2.5]) panel(0.9, 1.1, 0xc99a68, 5.95, 1.7, z, -Math.PI / 2);
+  panel(2, 3, 0x2c3c5c, -5.95, 2.1, 0, Math.PI / 2);              // a window at night
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const tex = pmrem.fromScene(env, 0.02, 0.1, 50).texture;
+  pmrem.dispose();
+  return tex;
+})();
+scene.environmentIntensity = 0.55;
+
+const PANEL_CD = 240;
+const lamps = Array.from({ length: 4 }, () => {
   const l = new THREE.PointLight(0xffc589, 0, 0, 2);
   scene.add(l);
   return l;
 });
+// The ceiling diffusers: a wide, fully soft spot pointing straight down from each. (Area lights
+// looked much the same but cost over half the frame on a Retina screen.)
+const panels = Array.from({ length: 3 }, () => {
+  const l = new THREE.SpotLight(0xffd6a6, 0, 0, 1.25, 1, 2);
+  scene.add(l, l.target);
+  return l;
+});
+const moonlight = new THREE.DirectionalLight(MOON_COLOR, 6);
+moonlight.castShadow = true;
+moonlight.shadow.mapSize.set(TOUCH ? 1024 : 2048, TOUCH ? 1024 : 2048);
+moonlight.shadow.bias = -0.0004;
+moonlight.shadow.normalBias = 0.02;
+moonlight.shadow.radius = 2.5;
+scene.add(moonlight, moonlight.target);
 
 // ── State ────────────────────────────────────────────────────────────────────
 
@@ -235,6 +369,7 @@ function track(x) { disposables.push(x); return x; }
 
 function clearFloor() {
   if (group) scene.remove(group);
+  windowBoxes = [];
   for (const d of disposables.splice(0)) d.dispose();
   for (const s of workState) { s.sm?.dispose(); s.md?.dispose(); s.labelTex?.dispose(); }
   workState = []; artMeshes = []; targets = []; solids = [];
@@ -254,6 +389,7 @@ function mergedMesh(geos, mat) {
 }
 
 function buildFloor(i) {
+  adaptFrom = performance.now() + 3000;    // shaders compile and textures upload: not a fair sample
   clearFloor();
   floorIdx = i;
   floor = museum.floors[i];
@@ -261,15 +397,19 @@ function buildFloor(i) {
   scene.add(group);
   const H = museum.height;
 
-  // Floor and ceiling.
-  const fw = floor.size.w + 1, fd = floor.size.d + 1;
-  const ground = new THREE.Mesh(track(new THREE.PlaneGeometry(fw, fd)), M.floor);
-  ground.rotation.x = -Math.PI / 2;
-  ground.position.set(floor.size.w / 2, 0, floor.size.d / 2);
-  woodTex.repeat.set(fw / 4, fd / 4);
-  const ceil = new THREE.Mesh(track(new THREE.PlaneGeometry(fw, fd)), M.ceiling);
-  ceil.rotation.x = Math.PI / 2;
-  ceil.position.set(floor.size.w / 2, H, floor.size.d / 2);
+  // Floor and ceiling: only over the rooms, so the garden shows where there are none.
+  const groundGeos = [], ceilGeos = [];
+  for (const r of floor.rooms) {
+    const x0 = r.x0 - WALL_T / 2, x1 = r.x1 + WALL_T / 2, z0 = r.z0 - WALL_T / 2, z1 = r.z1 + WALL_T / 2;
+    const gg = new THREE.PlaneGeometry(x1 - x0, z1 - z0).rotateX(-Math.PI / 2).translate((x0 + x1) / 2, 0, (z0 + z1) / 2);
+    const uv = gg.attributes.uv, pos = gg.attributes.position;
+    for (let i = 0; i < uv.count; i++) uv.setXY(i, pos.getX(i) / 4, -pos.getZ(i) / 4);   // planks continuous room to room
+    groundGeos.push(gg);
+    ceilGeos.push(new THREE.BoxGeometry(x1 - x0, 0.2, z1 - z0).translate((x0 + x1) / 2, H + 0.1, (z0 + z1) / 2));
+  }
+  const ground = mergedMesh(groundGeos, M.floor), ceil = mergedMesh(ceilGeos, M.ceiling);
+  ground.receiveShadow = true;
+  ceil.castShadow = true;
   group.add(ground, ceil);
 
   // Walls.
@@ -299,9 +439,14 @@ function buildFloor(i) {
   }
   for (const [geos, mat] of [[wallGeos, M.wall], [baseGeos, M.base], [diffGeos, M.diffuser], [benchGeos, M.bench], [legGeos, M.benchLeg]]) {
     const mesh = mergedMesh(geos, mat);
-    if (mesh) group.add(mesh);
+    if (!mesh) continue;
+    mesh.castShadow = mat !== M.diffuser;
+    mesh.receiveShadow = true;
+    group.add(mesh);
   }
 
+  buildWindows();
+  buildSeams();
   buildElevator();
 
   // Signs.
@@ -316,7 +461,7 @@ function buildFloor(i) {
   }
 
   // Works: frames, mats, wall washes and labels merged per material; one mesh per image.
-  const frameGeos = { gilt: [], black: [] }, matGeos = [], washGeos = [], labelGeos = [];
+  const frameGeos = { gilt: [], black: [] }, matGeos = [], washGeos = [], shadowGeos = [];
   const root = new THREE.Object3D();
   const local = new THREE.Matrix4();
   floor.works.forEach((w, idx) => {
@@ -336,6 +481,11 @@ function buildFloor(i) {
     } else {
       fg.push(boxGeo(ow - 2 * b, oh - 2 * b, 0.02, at(0, 0, 0.01)));   // backing behind the canvas
     }
+
+    // Its shadow on the wall, from the spot above: dropped a little, and softer below.
+    const sg = new THREE.PlaneGeometry(ow / 0.68 + 0.06, oh / 0.68 + 0.1);
+    sg.applyMatrix4(at(0, -0.035 - 0.01 * oh, 0.002));
+    shadowGeos.push(sg);
 
     const art = new THREE.Mesh(track(new THREE.PlaneGeometry(w.w, w.h)), new THREE.MeshBasicMaterial({ color: 0x2b241e }));
     art.matrixAutoUpdate = false;
@@ -385,11 +535,179 @@ function buildFloor(i) {
     bg.applyMatrix4(new THREE.Matrix4().multiplyMatrices(root.matrix, local.makeTranslation((lo + hi) / 2, mid + 0.1, 0.004)));
     bandGeos.push(bg);
   }
-  for (const [geos, mat] of [[frameGeos.gilt, M.gilt], [frameGeos.black, M.black], [matGeos, M.mat], [washGeos, M.wash], [bandGeos, M.band]]) {
+  for (const [geos, mat] of [[shadowGeos, M.frameShadow], [frameGeos.gilt, M.gilt], [frameGeos.black, M.black], [matGeos, M.mat],
+                             [washGeos, M.wash], [bandGeos, M.band]]) {
     const mesh = mergedMesh(geos, mat);
     if (mesh) group.add(mesh);
   }
+  buildTrackLights();
+
+  // The moon: its shadows cover the whole floor; the garden is laid out around it.
+  const cx = floor.size.w / 2, cz = floor.size.d / 2, ext = Math.max(floor.size.w, floor.size.d) / 2 + 4;
+  moonlight.target.position.set(cx, 0, cz);
+  moonlight.position.set(cx, 0, cz).addScaledVector(MOON_DIR, 60);
+  Object.assign(moonlight.shadow.camera, { left: -ext, right: ext, top: ext, bottom: -ext, near: 1, far: 140 });
+  moonlight.shadow.camera.updateProjectionMatrix();
+  garden.build(floor, { cellW: CELL_W, cellD: CELL_D, wallT: WALL_T, height: H, seed: i + 1 });
+  shadowsDirty = { garden: true, gallery: true };
   roomIdx = -1;
+}
+
+// A frame in each window: bronze bars, glass, a stone sill. Where the moon shines in, a faint
+// shaft of light through the air, from the opening down to the patch it lights on the floor.
+function buildWindows() {
+  const bronze = [], glass = [], sill = [], shafts = [];
+  const root = new THREE.Object3D(), local = new THREE.Matrix4();
+  const travel = MOON_DIR.clone().negate();     // the way moonlight goes
+  for (const w of floor.windows) {
+    root.position.set(w.x, 0, w.z); root.rotation.set(0, w.rot, 0); root.updateMatrix();
+    const at = (x, y, z) => new THREE.Matrix4().multiplyMatrices(root.matrix, local.makeTranslation(x, y, z));
+    const hw = w.w / 2, h = w.head - w.sill, my = (w.sill + w.head) / 2, mz = -WALL_T / 2;
+    const bar = 0.07, mun = 0.035;
+    bronze.push(boxGeo(w.w, bar, 0.09, at(0, w.head - bar / 2, mz)), boxGeo(w.w, bar, 0.09, at(0, w.sill + bar / 2, mz)),
+                boxGeo(bar, h, 0.09, at(-hw + bar / 2, my, mz)), boxGeo(bar, h, 0.09, at(hw - bar / 2, my, mz)),
+                boxGeo(0.05, h, 0.07, at(0, my, mz)));                       // where the casements meet
+    for (let k = 1; k < 4; k++) bronze.push(boxGeo(w.w - 2 * bar, mun, 0.05, at(0, w.sill + (h * k) / 4, mz)));
+    for (const sx of [-1, 1]) bronze.push(boxGeo(mun, h, 0.05, at(sx * hw / 2, my, mz)));
+    const gg = new THREE.PlaneGeometry(w.w - 2 * bar, h - 2 * bar);
+    gg.applyMatrix4(at(0, my, mz));
+    glass.push(gg);
+    sill.push(boxGeo(w.w + 0.16, 0.05, WALL_T / 2 + 0.09, at(0, w.sill + 0.025, -WALL_T / 4 + 0.045)));
+    windowBoxes.push(new THREE.Box3().setFromBufferAttribute(gg.attributes.position).expandByScalar(0.3));
+
+    // The shaft: each corner of the opening, carried along the moonlight to the floor or a wall.
+    const n = new THREE.Vector3(Math.sin(w.rot), 0, Math.cos(w.rot));
+    if (n.dot(travel) <= 0.05) continue;
+    const room = floor.rooms[w.room];
+    const ends = (p) => {
+      let t = p.y / -travel.y;
+      for (const [k, lo, hi] of [["x", room.x0, room.x1], ["z", room.z0, room.z1]]) {
+        const v = travel[k];
+        if (v > 1e-6) t = Math.min(t, (hi - p[k]) / v);
+        if (v < -1e-6) t = Math.min(t, (lo - p[k]) / v);
+      }
+      return p.clone().addScaledVector(travel, Math.max(0, t));
+    };
+    const c = [[-hw, w.head], [hw, w.head], [hw, w.sill], [-hw, w.sill]].map(([x, y]) => new THREE.Vector3(x, y, 0).applyMatrix4(root.matrix));
+    const e = c.map(ends);
+    const pos = [], fade = [], across = [];
+    for (let k = 0; k < 4; k++) {
+      const a = c[k], b = c[(k + 1) % 4], ea = e[k], eb = e[(k + 1) % 4];
+      pos.push(...a.toArray(), ...b.toArray(), ...eb.toArray(), ...a.toArray(), ...eb.toArray(), ...ea.toArray());
+      fade.push(0, 0, 1, 0, 1, 1);
+      across.push(0, 1, 1, 0, 1, 0);
+    }
+    const sgeo = new THREE.BufferGeometry();
+    sgeo.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+    sgeo.setAttribute("aT", new THREE.Float32BufferAttribute(fade, 1));
+    sgeo.setAttribute("aU", new THREE.Float32BufferAttribute(across, 1));
+    shafts.push(sgeo);
+  }
+  for (const [geos, mat, cast] of [[bronze, M.bronze, true], [sill, M.sill, true], [glass, M.glass, false]]) {
+    const mesh = mergedMesh(geos, mat);
+    if (!mesh) continue;
+    mesh.castShadow = cast; mesh.receiveShadow = mat !== M.glass;
+    group.add(mesh);
+  }
+  const shaftMesh = mergedMesh(shafts, shaftMaterial);
+  if (shaftMesh) { shaftMesh.renderOrder = 2; group.add(shaftMesh); }
+}
+
+const shaftMaterial = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+  uniforms: { uTime: { value: 0 }, uColor: { value: new THREE.Color(MOON_COLOR) }, uStrength: { value: 0.09 } },
+  vertexShader: `attribute float aT, aU; varying float vT, vU; varying vec3 vW;
+    void main() { vT = aT; vU = aU; vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+  fragmentShader: `uniform float uTime, uStrength; uniform vec3 uColor; varying float vT, vU; varying vec3 vW;
+    void main() {
+      // brightest at the window, gone by the floor; soft along each face's edges, so the
+      // shaft has no hard outline
+      float fall = pow(1.0 - vT, 1.6) * smoothstep(0.0, 0.06, vT + 0.02);
+      fall *= smoothstep(0.0, 0.35, vU) * smoothstep(1.0, 0.65, vU);
+      // A beam you are standing in can't be seen as one; and a sheet seen face-on is thin air.
+      vec3 toEye = cameraPosition - vW;
+      vec3 n = normalize(cross(dFdx(vW), dFdy(vW)));
+      fall *= smoothstep(1.2, 4.0, length(toEye)) * (0.25 + 0.75 * (1.0 - abs(dot(n, normalize(toEye)))));
+      // slow drifting unevenness, as of dust in the air
+      float dust = 0.72 + 0.28 * sin(vW.x * 2.3 + uTime * 0.11) * sin(vW.y * 3.1 - uTime * 0.07) * sin(vW.z * 2.7 + uTime * 0.09);
+      gl_FragColor = vec4(uColor * uStrength * fall * dust, 1.0);
+    }`,
+});
+
+// Shading where surfaces meet: along the foot and head of every wall, and up each corner.
+function buildSeams() {
+  const H = museum.height, geos = [];
+  // A strip with its dark edge from a to b, fading over `w` toward `dir`.
+  const strip = (a, b, dir, w) => {
+    const c = b.clone().addScaledVector(dir, w), d = a.clone().addScaledVector(dir, w);
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.Float32BufferAttribute([...a.toArray(), ...b.toArray(), ...c.toArray(), ...a.toArray(), ...c.toArray(), ...d.toArray()], 3));
+    g.setAttribute("uv", new THREE.Float32BufferAttribute([0, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0], 2));
+    geos.push(g);
+  };
+  const V = (x, y, z) => new THREE.Vector3(x, y, z);
+  const UP = V(0, 1, 0), DOWN = V(0, -1, 0);
+  for (const r of floor.rooms) {
+    // Each wall: start and end corners (seen from inside), and the direction into the room.
+    const faces = {
+      N: [V(r.x0, 0, r.z0), V(r.x1, 0, r.z0), V(0, 0, 1)], E: [V(r.x1, 0, r.z0), V(r.x1, 0, r.z1), V(-1, 0, 0)],
+      S: [V(r.x1, 0, r.z1), V(r.x0, 0, r.z1), V(0, 0, -1)], W: [V(r.x0, 0, r.z1), V(r.x0, 0, r.z0), V(1, 0, 0)],
+    };
+    for (const [f, [a, b, inward]] of Object.entries(faces)) {
+      const len = a.distanceTo(b), u = b.clone().sub(a).divideScalar(len);
+      const spans = r.doors.some(d => d.face === f) ? [[0, len / 2 - 1.1], [len / 2 + 1.1, len]] : [[0, len]];
+      for (const [s0, s1] of spans) {
+        const p = a.clone().addScaledVector(u, s0), q = a.clone().addScaledVector(u, s1);
+        const o = inward.clone().multiplyScalar(0.003);
+        strip(p.clone().add(o).setY(0.003), q.clone().add(o).setY(0.003), inward, 0.4);                  // on the floor
+        strip(p.clone().add(o).setY(0.12), q.clone().add(o).setY(0.12), UP, 0.35);                         // above the skirting
+        strip(p.clone().add(o).setY(H - 0.003), q.clone().add(o).setY(H - 0.003), inward, 0.6);            // on the ceiling
+        strip(p.clone().add(o).setY(H), q.clone().add(o).setY(H), DOWN, 0.5);                              // top of the wall
+      }
+      // Up the corner at this wall's start, on this wall.
+      const o = inward.clone().multiplyScalar(0.003);
+      strip(a.clone().add(o).setY(H), a.clone().add(o).setY(0), u, 0.35);
+      strip(b.clone().add(o).setY(0), b.clone().add(o).setY(H), u.clone().negate(), 0.35);
+    }
+  }
+  const mesh = mergedMesh(geos, M.seam);
+  if (mesh) { mesh.renderOrder = 1; group.add(mesh); }
+}
+
+// Track lights on the ceiling: a rail round each gallery, a spot on it aimed at each work.
+function buildTrackLights() {
+  const H = museum.height, OFF = 1.15, rails = [], spots = [];
+  for (const r of floor.rooms) {
+    if (r.kind !== "gallery") continue;
+    const x0 = r.x0 + OFF, x1 = r.x1 - OFF, z0 = r.z0 + OFF, z1 = r.z1 - OFF, y = H - 0.03;
+    rails.push(new THREE.BoxGeometry(x1 - x0, 0.03, 0.04).translate((x0 + x1) / 2, y, z0), new THREE.BoxGeometry(x1 - x0, 0.03, 0.04).translate((x0 + x1) / 2, y, z1),
+               new THREE.BoxGeometry(0.04, 0.03, z1 - z0).translate(x0, y, (z0 + z1) / 2), new THREE.BoxGeometry(0.04, 0.03, z1 - z0).translate(x1, y, (z0 + z1) / 2));
+  }
+  let last = null;
+  for (const w of floor.works) {
+    if (floor.rooms[w.room].kind !== "gallery") continue;
+    const n = new THREE.Vector3(Math.sin(w.rot), 0, Math.cos(w.rot));
+    const p = new THREE.Vector3(w.x, H - 0.16, w.z).addScaledVector(n, OFF);
+    if (last && last.distanceTo(p) < 0.75) continue;       // closely hung: one spot lights a few
+    last = p;
+    spots.push({ p, aim: new THREE.Vector3(w.x, w.y + 0.1, w.z) });
+  }
+  const railMesh = mergedMesh(rails, M.fixture);
+  if (railMesh) group.add(railMesh);
+  if (!spots.length) return;
+  const body = track(new THREE.CylinderGeometry(0.045, 0.038, 0.18, 12).rotateX(Math.PI / 2));
+  const lens = track(new THREE.CircleGeometry(0.034, 12).translate(0, 0, 0.091));
+  const stem = track(new THREE.CylinderGeometry(0.008, 0.008, 0.13, 6));
+  const bodies = new THREE.InstancedMesh(body, M.fixture, spots.length), lenses = new THREE.InstancedMesh(lens, M.lens, spots.length);
+  const stems = new THREE.InstancedMesh(stem, M.fixture, spots.length);
+  const o = new THREE.Object3D();
+  spots.forEach(({ p, aim }, k) => {
+    o.position.copy(p); o.lookAt(aim); o.updateMatrix();
+    bodies.setMatrixAt(k, o.matrix); lenses.setMatrixAt(k, o.matrix);
+    o.position.set(p.x, H - 0.09, p.z); o.rotation.set(0, 0, 0); o.updateMatrix();
+    stems.setMatrixAt(k, o.matrix);
+  });
+  for (const m of [bodies, lenses, stems]) { m.computeBoundingSphere(); group.add(m); disposables.push(m); }
 }
 
 function buildElevator() {
@@ -424,17 +742,24 @@ function placeLamps(ri) {
   const H = museum.height;
   const r = floor.rooms[ri];
   const w = r.x1 - r.x0, d = r.z1 - r.z0;
-  [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]].forEach(([u, v], k) => {
-    lamps[k].position.set(r.x0 + u * w, H - 1.3, r.z0 + v * d);
-    lamps[k].intensity = 34;
+  // Low warm lamps toward the walls: the spill of the track lights.
+  [[0.2, 0.22], [0.8, 0.22], [0.2, 0.78], [0.8, 0.78]].forEach(([u, v], k) => {
+    lamps[k].position.set(r.x0 + u * w, H - 1.1, r.z0 + v * d);
+    lamps[k].intensity = 20;
   });
-  // A softer lamp in each neighbouring room, so doorways glow.
-  [ri - 1, ri + 1].forEach((n, k) => {
-    const nr = floor.rooms[n];
-    const l = lamps[4 + k];
-    if (nr) { l.position.set((nr.x0 + nr.x1) / 2, H - 1.3, (nr.z0 + nr.z1) / 2); l.intensity = 30; }
-    else l.intensity = 0;
+  // The diffusers: this room's, and dimmer, the rooms either side, so the doorways glow.
+  [[ri, PANEL_CD], [ri - 1, PANEL_CD * 0.56], [ri + 1, PANEL_CD * 0.56]].forEach(([n, power], k) => {
+    const nr = floor.rooms[n], l = panels[k];
+    if (!nr) { l.intensity = 0; return; }
+    const cx = (nr.x0 + nr.x1) / 2, cz = (nr.z0 + nr.z1) / 2;
+    l.position.set(cx, H - 0.05, cz);
+    l.target.position.set(cx, 0, cz);
+    l.target.updateMatrixWorld();
+    l.intensity = power * Math.sqrt(((nr.x1 - nr.x0) * (nr.z1 - nr.z0)) / 120);   // bigger rooms, bigger diffusers
   });
+  // Light the garden lanterns outside this room's windows (or the nearest ones).
+  const near = floor.windows.filter(wn => Math.abs(wn.room - ri) <= 1).map(wn => new THREE.Vector3(wn.x, 1.8, wn.z));
+  garden.focus(near.length ? near : [new THREE.Vector3((r.x0 + r.x1) / 2, 1.8, (r.z0 + r.z1) / 2)]);
   const name = r.kind === "gallery" ? `${r.id} · ${r.title}` : r.title;
   $("where-room").textContent = name + (r.subtitle ? ` · ${r.subtitle}` : "");
   $("where-floor").textContent = floor.label === "G" ? "Ground floor" : `Floor ${floor.label} · ${floor.artist}`;
@@ -442,8 +767,10 @@ function placeLamps(ri) {
 
 // ── Streaming the images ─────────────────────────────────────────────────────
 
-const loader = new THREE.TextureLoader();
 let inflight = 0;
+// Decoded images wait here and go to the GPU one per frame, so walking up to a wall of works
+// doesn't freeze while several big pictures upload at once.
+const uploads = [];
 const MAX_INFLIGHT = 4;
 
 function setArtMap(i) {
@@ -457,24 +784,57 @@ function setArtMap(i) {
 
 // Images come from this server's resized copies, or, in the public build
 // (export.ts), straight from Wikimedia Commons at its standard thumbnail widths.
+// Commons only serves set widths, so a tall work gets a narrower one: a 1920-wide copy of a
+// tall panel is ~5000 px high, three times the pixels, and its upload stalls a frame by 100 ms.
 const COMMONS_PX = { sm: 500, md: 1920, lg: 3840 };
-const imgUrl = (w, size) => w.thumb ? w.thumb.replace("{px}", COMMONS_PX[size]) : `img/${size}/${w.id}.jpg`;
+const COMMONS_STEPS = [250, 330, 500, 960, 1280, 1920, 3840];
+function commonsWidth(w, size) {
+  const want = COMMONS_PX[size], tall = w.px ? Math.max(1, w.px[1] / w.px[0]) : 1;
+  return COMMONS_STEPS.filter(s => s <= want && s * tall <= want * 1.15).pop() ?? COMMONS_STEPS[0];
+}
+const imgUrl = (w, size) => w.thumb ? w.thumb.replace("{px}", commonsWidth(w, size)) : `img/${size}/${w.id}.jpg`;
 
 function load(i, size) {
   const s = workState[i];
   s.loading.add(size);
   inflight++;
   const myFloor = floorIdx;
-  loader.load(imgUrl(floor.works[i], size), (t) => {
+  // Decode (and colour-convert) off the main thread into an ImageBitmap, which uploads without
+  // decoding again. A plain <img> gets re-decoded at upload when the JPEG has a colour profile,
+  // as Wikimedia's often do, freezing the frame.
+  decodeImage(imgUrl(floor.works[i], size)).then((src) => {
     inflight--;
-    if (myFloor !== floorIdx || workState[i] !== s) { t.dispose(); return; }
-    s.loading.delete(size);
-    t.colorSpace = THREE.SRGBColorSpace;
-    t.anisotropy = ANISO;
-    s[size]?.dispose();
-    s[size] = t;
-    setArtMap(i);
-  }, undefined, () => { inflight--; s.loading.delete(size); });
+    uploads.push(() => {
+      if (myFloor !== floorIdx || workState[i] !== s) { src.close?.(); return; }
+      s.loading.delete(size);
+      const t = new THREE.Texture(src);
+      if (src.close) {       // ImageBitmaps can't be flipped at upload: flip the texture coordinates
+        t.flipY = false; t.repeat.y = -1; t.offset.y = 1;
+        t.addEventListener("dispose", () => src.close());
+      }
+      t.colorSpace = THREE.SRGBColorSpace;
+      t.anisotropy = ANISO;
+      t.needsUpdate = true;
+      s[size]?.dispose();
+      s[size] = t;
+      setArtMap(i);
+      renderer.initTexture(t);    // upload now, in this frame's slot, not whenever it's first seen
+    });
+  }, () => { inflight--; s.loading.delete(size); });
+}
+
+const BITMAPS = typeof createImageBitmap === "function";
+async function decodeImage(url) {
+  if (BITMAPS) {
+    const res = await fetch(url, { mode: "cors" });
+    if (!res.ok) throw new Error(res.status);
+    return createImageBitmap(await res.blob());
+  }
+  const img = new Image();
+  img.crossOrigin = "anonymous";
+  img.src = url;
+  await img.decode();
+  return img;
 }
 
 function stream() {
@@ -671,7 +1031,7 @@ async function fade(fn) {
   $("fade").classList.add("on");
   await new Promise(r => setTimeout(r, 360));
   fn();
-  renderer.render(scene, camera);
+  render();
   $("fade").classList.remove("on");
 }
 
@@ -754,6 +1114,13 @@ function drawMap() {
   }
   g.fillStyle = "#8a7d69";
   for (const b of f.walls) if (b.y0 < 0.5) g.fillRect(X(b.x0), Z(b.z0), Math.max(1, (b.x1 - b.x0) * s), Math.max(1, (b.z1 - b.z0) * s));
+  // Windows: a pale line in the wall.
+  g.strokeStyle = "#8fa6d6"; g.lineWidth = 2.5;
+  for (const w of f.windows ?? []) {
+    const ax = Math.cos(w.rot) * w.w / 2, az = -Math.sin(w.rot) * w.w / 2;
+    const ox = -Math.sin(w.rot) * 0.15, oz = -Math.cos(w.rot) * 0.15;
+    g.beginPath(); g.moveTo(X(w.x + ox - ax), Z(w.z + oz - az)); g.lineTo(X(w.x + ox + ax), Z(w.z + oz + az)); g.stroke();
+  }
   g.fillStyle = "#d9b77a";
   for (const w of f.works) g.fillRect(X(w.x) - 1.5, Z(w.z) - 1.5, 3, 3);
   g.textAlign = "center"; g.textBaseline = "middle";
@@ -900,6 +1267,7 @@ function savedPos() {
 let last = performance.now(), streamAt = 0, hintAt = 0, saveAt = 0;
 function frame(now) {
   requestAnimationFrame(frame);
+  adapt(now, now - last);
   const dt = Math.min(0.05, (now - last) / 1000);
   last = now;
   if (!floor) return;
@@ -907,10 +1275,13 @@ function frame(now) {
   const ri = roomAt(player.x, player.z);
   if (ri >= 0 && ri !== roomIdx) { roomIdx = ri; placeLamps(ri); }
   if (now > streamAt) { stream(); streamAt = now + 250; }
+  uploads.shift()?.();
   if (now > hintAt) { updateHint(); hintAt = now + 120; }
   if (now > saveAt) { savePos(); saveAt = now + 2000; }
   if (ui.map && now % 500 < 20) drawMap();
-  renderer.render(scene, camera);
+  garden.update(camera, now / 1000, pxScale);
+  shaftMaterial.uniforms.uTime.value = now / 1000;
+  render();
 }
 
 async function main() {
@@ -946,5 +1317,7 @@ async function main() {
 }
 main();
 
-// For the console (and screenshots): gallery.goTo(floor, x, z, yaw), gallery.player.
-window.gallery = { player, goTo: (f, x, z, yaw) => goTo(f, x, z, yaw), openViewer, openMap, get museum() { return museum; }, get floor() { return floor; } };
+// For the console (and screenshots): gallery.goTo(floor, x, z, yaw), gallery.player, and the
+// scenes, renderer and camera for poking at the lighting.
+window.gallery = { player, goTo: (f, x, z, yaw) => goTo(f, x, z, yaw), openViewer, openMap, get museum() { return museum; }, get floor() { return floor; },
+  scene, garden, renderer, camera, THREE, get pixelRatio() { return pixelRatio; } };

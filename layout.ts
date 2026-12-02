@@ -27,13 +27,16 @@ export type Placed = Work & {
 };
 
 export type Box  = { x0: number; z0: number; x1: number; z1: number; y0: number; y1: number };
+// A window in an outside wall: centre of the opening on the wall's room-side face, the yaw of
+// that face's normal (pointing into the room), and the opening's width, sill and head heights.
+export type Window = { x: number; z: number; rot: number; w: number; sill: number; head: number; room: number };
 export type Sign = { x: number; y: number; z: number; rot: number; w: number; h: number; lines: string[]; style: "title" | "door" | "list" };
 export type Room = { id: number; x0: number; z0: number; x1: number; z1: number; title: string; subtitle: string;
                      kind: "lobby" | "hall" | "gallery"; doors: { face: Face; at: number }[];
                      bench?: { x: number; z: number; w: number; d: number } };
 export type Floor = {
   label: string; name: string; artist: string | null;
-  rooms: Room[]; walls: Box[]; signs: Sign[]; works: Placed[];
+  rooms: Room[]; walls: Box[]; windows: Window[]; signs: Sign[]; works: Placed[];
   elevator: { x: number; z: number; rot: number };
   spawn: { x: number; z: number; yaw: number };
   size: { w: number; d: number };
@@ -44,11 +47,17 @@ type Face = "N" | "E" | "S" | "W";
 
 export const CELL_W = 12, CELL_D = 10;    // room grid, metres (outer, wall centre to wall centre)
 export const WALL_T = 0.3, HEIGHT = 4.6;
-const COLS = 4, ROWS = 3, MAX_CELLS = COLS * ROWS;
+export const COLS = 4, ROWS = 3;
+const MAX_CELLS = COLS * ROWS;
 const DOOR_W = 2.2, DOOR_H = 3.0;
+const WIN_W = 2.0, WIN_SILL = 0.55, WIN_HEAD = 3.6;
+// The moon hangs in the north-west (see public/garden.js), so windows facing that way throw its
+// light onto the floor.
+const MOON_FACES: Face[] = ["N", "W"];
 const DOOR_MARGIN = 0.55;    // no art this close to a doorway
 const CORNER = 0.5;          // nor this close to a corner
 const LABEL_W = 0.2, LABEL_GAP = 0.07;
+const EYE_LINE = 1.6;
 
 const FACES: Face[] = ["N", "E", "S", "W"];   // clockwise, seen from above with north up
 // Rotation (yaw) that turns a plane's +z normal into the room-facing normal of each wall.
@@ -106,13 +115,14 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
   const floors: Floor[] = [];
 
   // ── Floor scaffolding ──
-  type Draft = { floor: Floor; cells: number; roomFaces: Map<number, { entry?: Face; exit?: Face }> };
+  type Opening = { face: Face; at: number; w: number };   // at: along the face, from its left end
+  type Draft = { floor: Floor; cells: number; roomFaces: Map<number, { entry?: Face; exit?: Face }>; windows: Map<number, Opening[]> };
 
   function newFloor(name: string, artist: string | null, label: string): Draft {
-    const floor: Floor = { label, name, artist, rooms: [], walls: [], signs: [], works: [],
+    const floor: Floor = { label, name, artist, rooms: [], walls: [], windows: [], signs: [], works: [],
       elevator: { x: 0, z: 0, rot: 0 }, spawn: { x: 0, z: 0, yaw: 0 }, size: { w: 0, d: 0 } };
     floors.push(floor);
-    return { floor, cells: 0, roomFaces: new Map() };
+    return { floor, cells: 0, roomFaces: new Map(), windows: new Map() };
   }
 
   function addRoom(d: Draft, kind: Room["kind"], title: string, subtitle = ""): Room | null {
@@ -125,22 +135,37 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
     if (i < MAX_CELLS - 1) faces.exit = faceToward(i, i + 1);
     d.roomFaces.set(i, faces);
     d.floor.rooms.push(room);
+    // One window, centred on an outside wall (the building's edge, so nothing will ever be
+    // built against it), preferring one the moon shines through, then the longer wall.
+    if (kind === "gallery" && windowsIn.has(hanging)) {
+      const [c, r] = cellPos(i);
+      const outside = FACES.filter(f => f !== faces.entry && f !== faces.exit &&
+        ((f === "N" && r === 0) || (f === "S" && r === ROWS - 1) || (f === "W" && c === 0) || (f === "E" && c === COLS - 1)));
+      const score = (f: Face) => (MOON_FACES.includes(f) ? 10 : 0) + face(room, f).len;
+      const best = outside.sort((a, b) => score(b) - score(a))[0];
+      if (best) d.windows.set(i, [{ face: best, at: face(room, best).len / 2, w: WIN_W }]);
+    }
     return room;
   }
 
   // Wall stretches free for art: each face minus corners and doorways.
   function pieces(d: Draft, room: Room) {
     const faces = d.roomFaces.get(room.id)!;
-    const doorFaces = [faces.entry, faces.exit].filter(Boolean) as Face[];
+    const gaps: Opening[] = [
+      ...([faces.entry, faces.exit].filter(Boolean) as Face[]).map(f => ({ face: f, at: face(room, f).len / 2, w: DOOR_W })),
+      ...(d.windows.get(room.id) ?? []),
+    ];
     const start = faces.entry ? (FACES.indexOf(faces.entry) + 1) % 4 : 0;
     const out: { f: Face; a: number; b: number }[] = [];
     for (let k = 0; k < 4; k++) {
       const f = FACES[(start + k) % 4];
       const { len } = face(room, f);
-      if (doorFaces.includes(f)) {
-        out.push({ f, a: CORNER, b: len / 2 - DOOR_W / 2 - DOOR_MARGIN });
-        out.push({ f, a: len / 2 + DOOR_W / 2 + DOOR_MARGIN, b: len - CORNER });
-      } else out.push({ f, a: CORNER, b: len - CORNER });
+      let a = CORNER;
+      for (const g of gaps.filter(g => g.face === f).sort((x, y) => x.at - y.at)) {
+        out.push({ f, a, b: g.at - g.w / 2 - DOOR_MARGIN });
+        a = g.at + g.w / 2 + DOOR_MARGIN;
+      }
+      out.push({ f, a, b: len - CORNER });
     }
     return out;
   }
@@ -148,7 +173,9 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
   function hang(floor: Floor, room: Room, w: Work, fr: Placed["frame"], f: Face, at: number) {
     const fc = face(room, f);
     const x = fc.sx + fc.dx * at, z = fc.sz + fc.dz * at;
-    const y = Math.min(HEIGHT - 0.45 - fr.outerH / 2, Math.max(1.5, fr.outerH / 2 + 0.55));
+    // Centred on a standing visitor's eye line (the browser's camera is at 1.62 m), unless
+    // that would bring a large work too near the floor.
+    const y = Math.min(HEIGHT - 0.45 - fr.outerH / 2, Math.max(EYE_LINE, fr.outerH / 2 + 0.55));
     const la = at + fr.outerW / 2 + LABEL_GAP + LABEL_W / 2;
     floor.works.push({ ...w, room: room.id, x, y, z, rot: FACE_ROT[f], frame: fr,
       label: { x: fc.sx + fc.dx * la, y: Math.min(1.3, y), z: fc.sz + fc.dz * la } });
@@ -208,6 +235,21 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
     // Walls: every grid edge of an occupied cell, once, with a doorway between consecutive rooms.
     const occupied = new Map<string, number>();
     for (let i = 0; i < n; i++) occupied.set(cellPos(i).join(","), i);
+    // Each window, as a span along the grid edge it sits in.
+    const winOnEdge = new Map<string, { lo: number; hi: number }[]>();
+    for (const [i, ws] of d.windows) {
+      if (i >= n) continue;
+      const [c, r] = cellPos(i), room = floor.rooms[i];
+      for (const wn of ws) {
+        const fc = face(room, wn.face);
+        const x = fc.sx + fc.dx * wn.at, z = fc.sz + fc.dz * wn.at;
+        const key = { N: `h${c},${r}`, S: `h${c},${r + 1}`, W: `v${c},${r}`, E: `v${c + 1},${r}` }[wn.face];
+        const along = wn.face === "N" || wn.face === "S" ? x : z;
+        if (!winOnEdge.has(key)) winOnEdge.set(key, []);
+        winOnEdge.get(key)!.push({ lo: along - wn.w / 2, hi: along + wn.w / 2 });
+        floor.windows.push({ x, z, rot: FACE_ROT[wn.face], w: wn.w, sill: WIN_SILL, head: WIN_HEAD, room: i });
+      }
+    }
     const seen = new Set<string>();
     const T = WALL_T;
     for (let i = 0; i < n; i++) {
@@ -227,6 +269,16 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
           ? { x0: e.at - T / 2, x1: e.at + T / 2, z0: a, z1: b, y0, y1 }
           : { x0: a, x1: b, z0: e.at - T / 2, z1: e.at + T / 2, y0, y1 };
         const a = e.from - T / 2, b = e.to + T / 2, mid = (e.from + e.to) / 2;
+        const wins = winOnEdge.get(e.key);
+        if (!door && wins) {
+          let lo = a;
+          for (const wn of wins.sort((x, y) => x.lo - y.lo)) {
+            floor.walls.push(box(lo, wn.lo), box(wn.lo, wn.hi, 0, WIN_SILL), box(wn.lo, wn.hi, WIN_HEAD, HEIGHT));
+            lo = wn.hi;
+          }
+          floor.walls.push(box(lo, b));
+          continue;
+        }
         if (!door) { floor.walls.push(box(a, b)); continue; }
         floor.walls.push(box(a, mid - DOOR_W / 2), box(mid + DOOR_W / 2, b), box(mid - DOOR_W / 2, mid + DOOR_W / 2, DOOR_H, HEIGHT));
         // Above the doorway, on each side: the name of the room it leads into.
@@ -258,6 +310,10 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
     return hall;
   }
 
+  // Which kinds of room get windows: all of them, unless that would cost an artist a floor.
+  let windowsIn = new Set<Work["type"]>(["paintings", "drawings", "prints"]);
+  let hanging: Work["type"] = "paintings";
+
   // ── Lobby ──
   const lobby = newFloor("Lobby", null, "G");
   const floorOf = new Map<string, string[]>();   // filled in below; the lobby directory is written at the end
@@ -269,22 +325,47 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
     const s = face(lobbyHall, "S");
     hang(lobby.floor, lobbyHall, featured, fr, "S", s.len / 2);
   }
+  { // Two windows onto the garden, either side of it.
+    const s = face(lobbyHall, "S");
+    lobby.windows.set(lobbyHall.id, [{ face: "S", at: s.len / 2 - 3.4, w: WIN_W }, { face: "S", at: s.len / 2 + 3.4, w: WIN_W }]);
+  }
 
   // ── Galleries ──
   let label = 1;
   for (const { name, life } of artists) {
     const mine = works.filter(w => w.artist === name);
     if (!mine.length) continue;
-    const startLabel = label;
-    let d = newFloor(name, name, String(label++));
     const groups = (["paintings", "drawings", "prints"] as const)
       .map(t => mine.filter(w => w.type === t).sort((a, b) => (a.year ?? 9999) - (b.year ?? 9999) || a.title.localeCompare(b.title)))
       .filter(g => g.length);
+    // As many windows as fit without costing the artist a floor: in every room if possible,
+    // else not in the most closely hung kind of room (prints, then drawings), else none.
+    const kinds = (["prints", "drawings", "paintings"] as const).filter(t => mine.some(w => w.type === t));
+    const tries = [...kinds.map((_, k) => new Set<Work["type"]>(kinds.slice(k))), new Set<Work["type"]>()];
+    const floorsWith = (t: Set<Work["type"]>) => {
+      const keep = floors.length;
+      windowsIn = t;
+      layoutArtist(name, life, mine, groups, label);
+      const used = floors.length - keep;
+      floors.length = keep;
+      return used;
+    };
+    const fewest = floorsWith(tries[tries.length - 1]);
+    windowsIn = tries.find(t => floorsWith(t) <= fewest)!;
+    const used = layoutArtist(name, life, mine, groups, label);
+    floorOf.set(name, [String(label), String(label + used - 1)]);
+    label += used;
+  }
+
+  function layoutArtist(name: string, life: string, mine: Work[], groups: Work[][], first: number): number {
+    let label = first;
+    let d = newFloor(name, name, String(label++));
     const hallLines = (cont: boolean) => [life ? `${life}` : "", cont ? "continued" : `${mine.length} works`];
     elevatorHall(d, name, hallLines(false), null);
     const drafts = [d];
     for (const group of groups) {
       const queue = [...group];
+      hanging = group[0].type;
       let n = 0;
       while (queue.length) {
         let room = addRoom(d, "gallery", "");
@@ -317,7 +398,7 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
       dr.floor.signs.push({ x: s.sx - s.len / 2, y: 1.9, z: s.sz, rot: FACE_ROT.S, w: 4.6, h: 2.6, style: "list",
         lines: ["On this floor", "", ...list] });
     }
-    floorOf.set(name, [String(startLabel), String(label - 1)]);
+    return drafts.length;
   }
   finishFloor(lobby);
 

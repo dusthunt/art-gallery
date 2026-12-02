@@ -33,7 +33,7 @@ for (const f of museum.floors) for (const w of f.works) {
 }
 
 mkdirSync(OUT, { recursive: true });
-for (const f of ["index.html", "app.js", "style.css"]) cpSync(join(ROOT, "public", f), join(OUT, f));
+for (const f of ["index.html", "app.js", "garden.js", "style.css"]) cpSync(join(ROOT, "public", f), join(OUT, f));
 await Bun.write(join(OUT, "gallery.json"), JSON.stringify(museum));
 await Bun.write(join(OUT, ".nojekyll"), "");
 console.log(`docs/: ${n} works linked to Wikimedia Commons${missing ? `, ${missing} without a Commons file (shown blank)` : ""}`);

@@ -5,7 +5,16 @@ A walkable 3D museum of the public-domain art in `~/Documents/art/prints`
 
 Each artist has a floor (a large collection continues on the next), reached by
 the elevator. A floor is an enfilade of rooms: paintings, then drawings, then
-prints, hung chronologically at their real size where Wikidata records it.
+prints, hung chronologically at their real size, centred on the eye line, where
+Wikidata records it.
+
+It is night. Rooms on the building's edge have a tall window onto a moonlit
+garden (one vista per window: a cypress allée, a reflecting pool, a parterre or
+a specimen tree, with lanterns and fireflies), and the moon throws the window's
+glazing bars across the floor. Inside, the works are lit by their own spots on
+the ceiling track; the room has a soft wash from its lay-light, a little warm
+spill, and the floor's satin finish catches all of it. If frames come in slow,
+the renderer draws fewer pixels (down to 0.75 per screen pixel) until it keeps up.
 
 ## Running it
 
@@ -23,7 +32,8 @@ default size and the next build fills in the real one.
 
 `docs/` is the same app with the layout baked in, and no images of its own:
 every work loads straight from Wikimedia Commons at its standard thumbnail
-widths (500 px across the room, 1920 px up close, 3840 px in the viewer), so the
+widths (500 px across the room, 1920 px up close, 3840 px in the viewer; tall
+works get the next width down, so a long panel isn't 5000 px high), so the
 site is well under 1 MB. GitHub Pages serves it from the `main` branch's
 `/docs` folder.
 
@@ -40,6 +50,9 @@ Wikimedia Commons, and each work's close-up view links to its Commons page.
 - `export.ts`: writes the static, Commons-linked copy in `docs/`.
 - `public/app.js`: the Three.js gallery: walking, lighting, image streaming,
   the close-up viewer, the map and the elevator.
+- `public/garden.js`: the night garden outside the windows, a scene of its own
+  (its own moon and lanterns) drawn before the gallery, so it shows only through
+  the glass.
 - `tools/thumb.swift`: downscales huge scans with ImageIO without decoding them at full size.
 
 ## Controls
