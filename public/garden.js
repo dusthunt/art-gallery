@@ -353,7 +353,8 @@ export function createGarden(renderer, { touch }) {
     scene.add(group);
     const r = rng(seed * 7919 + 13);
     const W = floor.size.w, D = floor.size.d, cx = W / 2, cz = D / 2;
-    const cells = floor.rooms.map(rm => ({ x0: rm.x0 - wallT / 2, z0: rm.z0 - wallT / 2, x1: rm.x1 + wallT / 2, z1: rm.z1 + wallT / 2 }));
+    // A room smaller than its grid cell (an elevator hall) still has the whole cell's building around it.
+    const cells = floor.rooms.map(rm => rm.cell ?? rm).map(c => ({ x0: c.x0 - wallT / 2, z0: c.z0 - wallT / 2, x1: c.x1 + wallT / 2, z1: c.z1 + wallT / 2 }));
     const inBuilding = (x, z, m = 0) => cells.some(c => x > c.x0 - m && x < c.x1 + m && z > c.z0 - m && z < c.z1 + m);
 
     const geos = { lawn: [], gravel: [], paving: [], hedge: [], stone: [], iron: [], flame: [], bark: [], water: [], pool: [], hidden: [] };

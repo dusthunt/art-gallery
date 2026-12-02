@@ -4,7 +4,8 @@ A walkable 3D museum of the public-domain art in `~/Documents/art/prints`
 (downloaded from Wikimedia Commons; see that folder's `manifest.csv`).
 
 Each artist has a floor (a large collection continues on the next), reached by
-the elevator. A floor is an enfilade of rooms: paintings, then drawings, then
+the elevator into a small hall, where a bronze plaque names the artist and
+another lists the rooms. A floor is an enfilade of rooms: paintings, then drawings, then
 prints, hung chronologically at their real size, centred on the eye line, where
 Wikidata records it.
 

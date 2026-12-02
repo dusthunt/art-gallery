@@ -285,51 +285,75 @@ const anyOverlay = () => ui.viewer || ui.map || ui.floors;
 const SERIF = '"Cormorant Garamond", Georgia, serif';
 
 function signTexture(s) {
+  if (s.style !== "door") return plaqueTexture(s);
   const ppm = 260, W = Math.min(2048, Math.round(s.w * ppm)), H = Math.round(W * s.h / s.w);
   return canvasTex(W, H, (g) => {
     g.fillStyle = "#e9dcc4";
     g.textBaseline = "middle";
     const u = H / s.h;                        // px per metre
-    if (s.style === "title") {
+    g.textAlign = "center";
+    g.font = `500 ${0.17 * u}px ${SERIF}`;
+    g.fillText(s.lines[0], W / 2, H * 0.36);
+    if (s.lines[1]) {
+      g.fillStyle = "#a8997f";
+      g.font = `italic 400 ${0.12 * u}px ${SERIF}`;
+      g.fillText(s.lines[1], W / 2, H * 0.74);
+    }
+  });
+}
+
+// A patinated bronze plate with gilt lettering: the hall's title ("plaque") or a list ("directory").
+// Sizes are in metres; type that won't fit is narrowed to fit, never wrapped.
+function plaqueTexture(s) {
+  const u = 1400, W = Math.round(s.w * u), H = Math.round(s.h * u);
+  return canvasTex(W, H, (g) => {
+    const bg = g.createLinearGradient(0, 0, W, H);
+    bg.addColorStop(0, "#3b2e22"); bg.addColorStop(0.55, "#2c2219"); bg.addColorStop(1, "#33271c");
+    g.fillStyle = bg;
+    g.fillRect(0, 0, W, H);
+    g.strokeStyle = "rgba(214,184,128,0.55)";
+    g.lineWidth = 0.0025 * u;
+    const inset = 0.022 * u;
+    g.strokeRect(inset, inset, W - 2 * inset, H - 2 * inset);
+    g.textBaseline = "middle";
+    const maxW = W - 0.1 * u;
+    const text = (str, x, y, font, color, room = maxW) => {
+      g.font = font;
+      g.fillStyle = color;
+      const m = g.measureText(str).width;
+      if (m > room) { g.save(); g.translate(x, y); g.scale(room / m, 1); g.fillText(str, 0, 0); g.restore(); }
+      else g.fillText(str, x, y);
+    };
+    const GILT = "#e4cf9f", SOFT = "#bfa982";
+    if (s.style === "plaque") {
       g.textAlign = "center";
-      g.font = `500 ${0.5 * u}px ${SERIF}`;
-      g.fillText(s.lines[0], W / 2, H * 0.3);
-      g.fillStyle = "#b9a98d";
-      let y = H * 0.3 + 0.5 * u;
-      for (const line of s.lines.slice(1)) {
-        if (!line) { y += 0.12 * u; continue; }
-        const small = /^Floor /.test(line);
-        g.font = small ? `500 ${0.1 * u}px -apple-system, sans-serif` : `italic 400 ${0.2 * u}px ${SERIF}`;
-        if (small) { g.letterSpacing = `${0.03 * u}px`; y += 0.08 * u; }
-        g.fillText(small ? line.toUpperCase() : line, W / 2, y);
+      const [title, ...rest] = s.lines.filter(Boolean);
+      const rows = [[title, `500 ${0.07 * u}px ${SERIF}`, GILT, 0.1],
+        ...rest.map(l => /^Floor /.test(l)
+          ? [l.toUpperCase(), `500 ${0.02 * u}px -apple-system, "Helvetica Neue", sans-serif`, SOFT, 0.05]
+          : [l, `italic 400 ${0.034 * u}px ${SERIF}`, SOFT, 0.05])];
+      const total = rows.reduce((a, r) => a + r[3], 0);
+      let y = (H - total * u) / 2;
+      for (const [str, font, color, lh] of rows) {
+        if (/sans-serif/.test(font)) g.letterSpacing = `${0.004 * u}px`;
+        text(str, W / 2, y + (lh * u) / 2, font, color);
         g.letterSpacing = "0px";
-        y += 0.26 * u;
-      }
-    } else if (s.style === "door") {
-      g.textAlign = "center";
-      g.font = `500 ${0.17 * u}px ${SERIF}`;
-      g.fillText(s.lines[0], W / 2, H * 0.36);
-      if (s.lines[1]) {
-        g.fillStyle = "#a8997f";
-        g.font = `italic 400 ${0.12 * u}px ${SERIF}`;
-        g.fillText(s.lines[1], W / 2, H * 0.74);
+        y += lh * u;
       }
     } else {
       g.textAlign = "left";
-      const pad = 0.1 * u;
-      let y = 0.16 * u;
-      s.lines.forEach((line, i) => {
-        if (!line) { y += 0.08 * u; return; }
-        if (i === 0) {
-          g.font = `500 ${0.2 * u}px ${SERIF}`;
-          g.fillText(line, pad, y);
-          y += 0.27 * u;
-          g.fillStyle = "#c9b99c";
-        } else {
-          g.font = `400 ${0.115 * u}px ${SERIF}`;
-          g.fillText(line, pad, y);
-          y += 0.165 * u;
-        }
+      const pad = 0.05 * u, [head, ...rows] = s.lines.filter(Boolean);
+      text(head, pad, 0.075 * u, `500 ${0.042 * u}px ${SERIF}`, GILT);
+      // "3   Paintings III  ·  1500–1508": the first column lines up.
+      const font = `400 ${0.029 * u}px ${SERIF}`;
+      g.font = font;
+      const cols = rows.map(l => l.match(/^(\S+(?: \S+)?)\s{3,}(.*)$/) ?? [null, "", l]);
+      const colW = Math.max(0, ...cols.map(c => c[1] ? g.measureText(c[1]).width : 0));
+      const gap = colW ? 0.025 * u : 0;
+      cols.forEach(([, a, b], i) => {
+        const y = (0.16 + 0.052 * i) * u;
+        if (a) text(a, pad, y, font, SOFT);
+        text(b, pad + colW + gap, y, font, GILT, maxW - colW - gap);
       });
     }
   });
@@ -452,12 +476,27 @@ function buildFloor(i) {
   // Signs.
   for (const s of floor.signs) {
     const tex = track(signTexture(s));
-    const mesh = new THREE.Mesh(track(new THREE.PlaneGeometry(s.w, s.h)),
-      track(new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false })));
-    mesh.position.set(s.x, s.y, s.z);
-    mesh.rotation.y = s.rot;
-    mesh.translateZ(0.012);
-    group.add(mesh);
+    if (s.style === "door") {
+      const mesh = new THREE.Mesh(track(new THREE.PlaneGeometry(s.w, s.h)),
+        track(new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false })));
+      mesh.position.set(s.x, s.y, s.z);
+      mesh.rotation.y = s.rot;
+      mesh.translateZ(0.012);
+      group.add(mesh);
+      continue;
+    }
+    // A plaque: a thin bronze plate standing off the wall, with a soft shadow under it.
+    tex.anisotropy = ANISO;
+    const face = track(new THREE.MeshStandardMaterial({ map: tex, metalness: 0.35, roughness: 0.42, envMapIntensity: 1.2 }));
+    const plate = new THREE.Mesh(track(new THREE.BoxGeometry(s.w, s.h, 0.012)), [M.bronze, M.bronze, M.bronze, M.bronze, face, M.bronze]);
+    plate.position.set(s.x, s.y, s.z);
+    plate.rotation.y = s.rot;
+    plate.translateZ(0.008);
+    const shadow = new THREE.Mesh(track(new THREE.PlaneGeometry(s.w / 0.68 + 0.03, s.h / 0.68 + 0.05)), M.frameShadow);
+    shadow.position.set(s.x, s.y - 0.025, s.z);
+    shadow.rotation.y = s.rot;
+    shadow.translateZ(0.002);
+    group.add(plate, shadow);
   }
 
   // Works: frames, mats, wall washes and labels merged per material; one mesh per image.
@@ -745,7 +784,7 @@ function placeLamps(ri) {
   // Low warm lamps toward the walls: the spill of the track lights.
   [[0.2, 0.22], [0.8, 0.22], [0.2, 0.78], [0.8, 0.78]].forEach(([u, v], k) => {
     lamps[k].position.set(r.x0 + u * w, H - 1.1, r.z0 + v * d);
-    lamps[k].intensity = 20;
+    lamps[k].intensity = 20 * Math.min(1, Math.sqrt((w * d) / 110));   // gentler in a small room
   });
   // The diffusers: this room's, and dimmer, the rooms either side, so the doorways glow.
   [[ri, PANEL_CD], [ri - 1, PANEL_CD * 0.56], [ri + 1, PANEL_CD * 0.56]].forEach(([n, power], k) => {

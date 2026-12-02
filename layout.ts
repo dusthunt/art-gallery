@@ -30,10 +30,12 @@ export type Box  = { x0: number; z0: number; x1: number; z1: number; y0: number;
 // A window in an outside wall: centre of the opening on the wall's room-side face, the yaw of
 // that face's normal (pointing into the room), and the opening's width, sill and head heights.
 export type Window = { x: number; z: number; rot: number; w: number; sill: number; head: number; room: number };
-export type Sign = { x: number; y: number; z: number; rot: number; w: number; h: number; lines: string[]; style: "title" | "door" | "list" };
+// "plaque": a small bronze plate (title, then smaller lines); "directory": the same, as a list.
+export type Sign = { x: number; y: number; z: number; rot: number; w: number; h: number; lines: string[]; style: "plaque" | "door" | "directory" };
 export type Room = { id: number; x0: number; z0: number; x1: number; z1: number; title: string; subtitle: string;
                      kind: "lobby" | "hall" | "gallery"; doors: { face: Face; at: number }[];
-                     bench?: { x: number; z: number; w: number; d: number } };
+                     bench?: { x: number; z: number; w: number; d: number };
+                     cell?: { x0: number; z0: number; x1: number; z1: number } };   // set when the room is smaller than its grid cell
 export type Floor = {
   label: string; name: string; artist: string | null;
   rooms: Room[]; walls: Box[]; windows: Window[]; signs: Sign[]; works: Placed[];
@@ -58,6 +60,7 @@ const DOOR_MARGIN = 0.55;    // no art this close to a doorway
 const CORNER = 0.5;          // nor this close to a corner
 const LABEL_W = 0.2, LABEL_GAP = 0.07;
 const EYE_LINE = 1.6;
+const HALL_W = 6.0, HALL_D = 6.0;   // a gallery floor's elevator hall: a small vestibule, not a whole cell
 
 const FACES: Face[] = ["N", "E", "S", "W"];   // clockwise, seen from above with north up
 // Rotation (yaw) that turns a plane's +z normal into the room-facing normal of each wall.
@@ -110,6 +113,15 @@ const yearSpan = (ws: Work[]) => {
   const a = Math.min(...ys), b = Math.max(...ys);
   return a === b ? `${a}` : `${a}–${b}`;
 };
+
+// Wall text is a small plaque at eye level, never a wall of lettering.
+function plaque(fc: ReturnType<typeof face>, f: Face, at: number, lines: string[]): Sign {
+  return { x: fc.sx + fc.dx * at, y: 1.55, z: fc.sz + fc.dz * at, rot: FACE_ROT[f], w: 0.8, h: 0.5, style: "plaque", lines };
+}
+function directory(fc: ReturnType<typeof face>, f: Face, at: number, lines: string[], w = 0.72): Sign {
+  const h = 0.16 + 0.052 * lines.length;
+  return { x: fc.sx + fc.dx * at, y: Math.max(1.45, 0.35 + h / 2), z: fc.sz + fc.dz * at, rot: FACE_ROT[f], w, h, style: "directory", lines };
+}
 
 export function layoutMuseum(works: Work[], artists: { name: string; life: string }[], featuredTitle = "Two Chained Monkeys"): Museum {
   const floors: Floor[] = [];
@@ -292,20 +304,38 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
         }
       }
     }
+    // A room smaller than its cell is closed off from the rest of it.
+    for (const rm of floor.rooms) {
+      if (!rm.cell) continue;
+      const wall = (x0: number, x1: number, z0: number, z1: number) => floor.walls.push({ x0, x1, z0, z1, y0: 0, y1: HEIGHT });
+      if (rm.x0 > rm.cell.x0) wall(rm.x0 - T, rm.x0, rm.z0, rm.z1);
+      if (rm.z0 > rm.cell.z0) wall(rm.x0 - T, rm.x1, rm.z0 - T, rm.z0);
+      if (rm.z1 < rm.cell.z1) wall(rm.x0 - T, rm.x1, rm.z1, rm.z1 + T);
+    }
     floor.size = { w: COLS * CELL_W, d: Math.ceil(n / COLS) * CELL_D };
   }
 
-  // The elevator sits on the hall's west wall (always an outside wall); you arrive facing east.
-  function elevatorHall(d: Draft, title: string, lines: string[], list: string[] | null) {
-    const hall = addRoom(d, d.floor.label === "G" ? "lobby" : "hall", d.floor.label === "G" ? "Lobby" : "Elevator hall")!;
+  // The elevator sits on the hall's west wall; you arrive facing east. The lobby fills its cell;
+  // a gallery floor's hall is a small vestibule at the east end of it, by the doorway into the
+  // galleries, with the rest of the cell closed off behind the elevator like a lift shaft.
+  // Its plaque is on the doorway wall, to the left of the door.
+  function elevatorHall(d: Draft, title: string, lines: string[]) {
+    const lobby = d.floor.label === "G";
+    const hall = addRoom(d, lobby ? "lobby" : "hall", lobby ? "Lobby" : "Elevator hall")!;
+    if (!lobby) {
+      hall.cell = { x0: hall.x0, z0: hall.z0, x1: hall.x1, z1: hall.z1 };
+      const mz = (hall.z0 + hall.z1) / 2;
+      hall.x0 = hall.x1 - HALL_W; hall.z0 = mz - HALL_D / 2; hall.z1 = mz + HALL_D / 2;
+    }
     const midZ = (hall.z0 + hall.z1) / 2;
     d.floor.elevator = { x: hall.x0, z: midZ, rot: FACE_ROT.W };
     d.floor.spawn = { x: hall.x0 + 1.8, z: midZ, yaw: -Math.PI / 2 };
-    const n = face(hall, "N");
-    d.floor.signs.push({ x: n.sx + n.len / 2, y: 2.25, z: n.sz, rot: FACE_ROT.N, w: 7, h: 2.2, style: "title", lines: [title, ...lines] });
-    if (list) {
-      const s = face(hall, "S");
-      d.floor.signs.push({ x: s.sx - s.len / 2, y: 1.9, z: s.sz, rot: FACE_ROT.S, w: 4.6, h: 2.6, style: "list", lines: list });
+    if (lobby) {
+      const n = face(hall, "N");
+      d.floor.signs.push(plaque(n, "N", n.len / 2, [title, ...lines]));
+    } else {
+      const e = face(hall, "E");
+      d.floor.signs.push(plaque(e, "E", (e.len / 2 - DOOR_W / 2) / 2, [title, ...lines]));
     }
     return hall;
   }
@@ -317,7 +347,7 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
   // ── Lobby ──
   const lobby = newFloor("Lobby", null, "G");
   const floorOf = new Map<string, string[]>();   // filled in below; the lobby directory is written at the end
-  const lobbyHall = elevatorHall(lobby, "The Collection", ["Paintings, drawings and prints", "", "Take the elevator to the galleries"], null);
+  const lobbyHall = elevatorHall(lobby, "The Collection", ["Paintings, drawings and prints", "Take the elevator to the galleries"]);
   const featured = works.find(w => w.title === featuredTitle);
   if (featured) {
     // Hung alone, centred on the south wall, larger-than-life is not the point: real size.
@@ -361,7 +391,7 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
     let label = first;
     let d = newFloor(name, name, String(label++));
     const hallLines = (cont: boolean) => [life ? `${life}` : "", cont ? "continued" : `${mine.length} works`];
-    elevatorHall(d, name, hallLines(false), null);
+    elevatorHall(d, name, hallLines(false));
     const drafts = [d];
     for (const group of groups) {
       const queue = [...group];
@@ -373,7 +403,7 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
           finishFloor(d);
           d = newFloor(`${name} (continued)`, name, String(label++));
           drafts.push(d);
-          elevatorHall(d, name, hallLines(true), null);
+          elevatorHall(d, name, hallLines(true));
           room = addRoom(d, "gallery", "")!;
         }
         const before = d.floor.works.length;
@@ -388,15 +418,13 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
       }
     }
     finishFloor(d);
-    // Each hall lists the rooms on its floor.
+    // Each hall lists the rooms on its floor, on a plaque to the right of the doorway.
     for (const dr of drafts) {
-      const hall = dr.floor.signs.find(s => s.style === "title")!;
+      const hall = dr.floor.signs.find(s => s.style === "plaque")!;
       hall.lines.push(`Floor ${dr.floor.label}`);
       const list = dr.floor.rooms.filter(r => r.kind === "gallery").map(r => `${r.id}   ${r.title}${r.subtitle ? `  ·  ${r.subtitle}` : ""}`);
-      const hallRoom = dr.floor.rooms[0];
-      const s = face(hallRoom, "S");
-      dr.floor.signs.push({ x: s.sx - s.len / 2, y: 1.9, z: s.sz, rot: FACE_ROT.S, w: 4.6, h: 2.6, style: "list",
-        lines: ["On this floor", "", ...list] });
+      const e = face(dr.floor.rooms[0], "E");
+      dr.floor.signs.push(directory(e, "E", e.len - (e.len / 2 - DOOR_W / 2) / 2, ["On this floor", ...list]));
     }
     return drafts.length;
   }
@@ -404,11 +432,10 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
 
   // Lobby directory, on the east wall.
   const e = face(lobbyHall, "E");
-  lobby.floor.signs.push({ x: e.sx, y: 1.95, z: e.sz + e.len / 2, rot: FACE_ROT.E, w: 5.2, h: 2.8, style: "list",
-    lines: ["Directory", "", ...artists.filter(a => floorOf.has(a.name)).map(a => {
+  lobby.floor.signs.push(directory(e, "E", e.len / 2, ["Directory", ...artists.filter(a => floorOf.has(a.name)).map(a => {
       const [f0, f1] = floorOf.get(a.name)!;
       return `${f0 === f1 ? `Floor ${f0}` : `Floors ${f0}–${f1}`}    ${a.name}${a.life ? `  (${a.life})` : ""}`;
-    })] });
+    })], 0.9));
 
   return { height: HEIGHT, floors };
 }
