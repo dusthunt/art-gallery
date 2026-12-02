@@ -67,7 +67,7 @@ function adapt(now, ms) {
 }
 
 // Shadows are drawn on the first frame after a floor is built (each scene keeps its own).
-let shadowsDirty = { garden: true, gallery: true };
+let shadowsDirty = { garden: true, gallery: true }, gardenBuilt = false;
 const frustum = new THREE.Frustum(), projView = new THREE.Matrix4();
 let windowBoxes = [];
 function render() {
@@ -587,7 +587,9 @@ function buildFloor(i) {
   moonlight.position.set(cx, 0, cz).addScaledVector(MOON_DIR, 60);
   Object.assign(moonlight.shadow.camera, { left: -ext, right: ext, top: ext, bottom: -ext, near: 1, far: 140 });
   moonlight.shadow.camera.updateProjectionMatrix();
-  garden.build(floor, { cellW: CELL_W, cellD: CELL_D, wallT: WALL_T, height: H, seed: i + 1 });
+  // One garden for the building, built with the first floor; each floor sees it from its own height.
+  if (!gardenBuilt) { garden.build(museum, { cellW: CELL_W, cellD: CELL_D, wallT: WALL_T, storey: museum.storey ?? 5.2 }); gardenBuilt = true; }
+  garden.setLevel(i * (museum.storey ?? 5.2));
   shadowsDirty = { garden: true, gallery: true };
   roomIdx = -1;
 }

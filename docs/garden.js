@@ -4,6 +4,8 @@
 //
 // Each window looks down its own vista (an allée of cypresses, a reflecting pool, a parterre,
 // a specimen tree), joined by a gravel walk around the building; woods close the view beyond.
+// There is one garden for the whole building, laid out around every floor's windows; on an
+// upper floor it is lowered by that floor's height, so you look down on it.
 
 import * as THREE from "three";
 import { mergeGeometries, mergeVertices } from "three/addons/utils/BufferGeometryUtils.js";
@@ -176,14 +178,21 @@ function box(w, h, d, x, y, z, rotY = 0, tile = 0) {
 function skyMaterial() {
   return new THREE.ShaderMaterial({
     side: THREE.BackSide, depthWrite: false, fog: false,
-    uniforms: { uMoon: { value: MOON_DIR } },
+    uniforms: { uMoon: { value: MOON_DIR }, uFog: { value: new THREE.Color(FOG) } },
     vertexShader: `varying vec3 vDir;
       void main() { vDir = normalize(position); vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_Position = p.xyww; }`,
-    fragmentShader: `varying vec3 vDir; uniform vec3 uMoon;
+    fragmentShader: `varying vec3 vDir; uniform vec3 uMoon, uFog;
       void main() {
         float h = max(vDir.y, 0.0);
         vec3 col = mix(vec3(0.075, 0.105, 0.17), vec3(0.012, 0.018, 0.04), pow(h, 0.55));
-        col = mix(vec3(0.035, 0.05, 0.07), col, smoothstep(-0.08, 0.02, vDir.y));     // below the horizon: dark ground haze
+        // Below the horizon: the fog, put through the same tone mapping and encoding as the
+        // fogged ground, so where the ground gives out (seen from an upper floor) there's no seam.
+        vec3 haze = uFog;
+        #ifdef TONE_MAPPING
+          haze = toneMapping(haze);
+        #endif
+        haze = linearToOutputTexel(vec4(haze, 1.0)).rgb;
+        col = mix(haze, col, smoothstep(-0.08, 0.02, vDir.y));
         float m = max(dot(vDir, uMoon), 0.0);
         col += vec3(0.16, 0.2, 0.3) * pow(m, 18.0) + vec3(0.05, 0.065, 0.1) * pow(m, 4.0);
         gl_FragColor = vec4(col, 1.0);
@@ -306,13 +315,17 @@ export function createGarden(renderer, { touch }) {
   moon.shadow.bias = -0.0006;
   moon.shadow.normalBias = 0.04;
   moon.shadow.radius = 3;
-  scene.add(moon, moon.target);
+  // Everything on the ground (and the lights that go with it) sits in `world`, which drops by
+  // the height of the floor you're on. The sky stays put: it's only directions.
+  const world = new THREE.Group();
+  scene.add(world);
+  world.add(moon, moon.target);
   scene.add(new THREE.HemisphereLight(0x3a5080, 0x0c100b, 1.4));
 
   // A few real lights for the lanterns nearest the room you're in; the rest only glow.
   const lanternLights = Array.from({ length: 4 }, () => {
     const l = new THREE.PointLight(0xffb066, 0, 9, 2);
-    scene.add(l);
+    world.add(l);
     return l;
   });
 
@@ -340,21 +353,36 @@ export function createGarden(renderer, { touch }) {
   let group = null, disposables = [], lanterns = [], fireflies = null, halos = null;
 
   function clear() {
-    if (group) scene.remove(group);
+    if (group) world.remove(group);
     for (const d of disposables.splice(0)) d.dispose();
     lanterns = []; fireflies = halos = null;
   }
 
-  // Lay out the garden around one floor of the building.
-  function build(floor, { cellW, cellD, wallT, height, seed }) {
+  // Lay out the garden around the whole building: every cell any floor uses, and a vista for
+  // every window position on any floor.
+  function build(museum, { cellW, cellD, wallT, storey, seed = 1 }) {
     clear();
     group = new THREE.Group();
     group.position.y = -0.03;      // the garden's ground just below the gallery floor, which is drawn over it
-    scene.add(group);
+    world.add(group);
     const r = rng(seed * 7919 + 13);
-    const W = floor.size.w, D = floor.size.d, cx = W / 2, cz = D / 2;
+    const W = Math.max(...museum.floors.map(f => f.size.w)), D = Math.max(...museum.floors.map(f => f.size.d));
+    const cx = W / 2, cz = D / 2, top = museum.floors.length * storey;
     // A room smaller than its grid cell (an elevator hall) still has the whole cell's building around it.
-    const cells = floor.rooms.map(rm => rm.cell ?? rm).map(c => ({ x0: c.x0 - wallT / 2, z0: c.z0 - wallT / 2, x1: c.x1 + wallT / 2, z1: c.z1 + wallT / 2 }));
+    const cellMap = new Map();
+    for (const f of museum.floors) for (const rm of f.rooms) {
+      const c = rm.cell ?? rm;
+      cellMap.set(`${Math.round(c.x0)},${Math.round(c.z0)}`, { x0: c.x0 - wallT / 2, z0: c.z0 - wallT / 2, x1: c.x1 + wallT / 2, z1: c.z1 + wallT / 2 });
+    }
+    const cells = [...cellMap.values()];
+    // Windows at the same place on different floors share a vista, as do windows on the same wall
+    // closer together than a vista is wide (the lobby's pair): they look down one between them.
+    const windows = [];
+    for (const f of museum.floors) for (const w of f.windows) {
+      const near = windows.find(o => o.rot === w.rot && Math.hypot(o.x - w.x, o.z - w.z) < 8);
+      if (!near) windows.push({ ...w });
+      else if (Math.hypot(near.x - w.x, near.z - w.z) > 0.5) Object.assign(near, { x: (near.x + w.x) / 2, z: (near.z + w.z) / 2 });
+    }
     const inBuilding = (x, z, m = 0) => cells.some(c => x > c.x0 - m && x < c.x1 + m && z > c.z0 - m && z < c.z1 + m);
 
     const geos = { lawn: [], gravel: [], paving: [], hedge: [], stone: [], iron: [], flame: [], bark: [], water: [], pool: [], hidden: [] };
@@ -373,7 +401,7 @@ export function createGarden(renderer, { touch }) {
       rectXZ(ring.x1 - PATH / 2, ring.z0 + PATH / 2, ring.x1 + PATH / 2, ring.z1 - PATH / 2, 0.002, 3));
 
     // Each window's vista: a frame of reference with s running away from the wall, t across.
-    const vistas = floor.windows.map(w => {
+    const vistas = windows.map(w => {
       const nx = Math.sin(w.rot), nz = Math.cos(w.rot);     // into the room
       const ox = w.x - nx * wallT, oz = w.z - nz * wallT;     // outside face of the wall
       const at = (s, t) => [ox - nx * s + nz * t, oz - nz * s - nx * t];
@@ -425,7 +453,7 @@ export function createGarden(renderer, { touch }) {
     let poolCount = 0;
     vistas.forEach((v, i) => {
       let kind = kinds[Math.floor(r() * kinds.length)];
-      if (i === 0) kind = floor.windows.length > 2 ? "pool" : "allee";
+      if (i === 0) kind = windows.length > 2 ? "pool" : "allee";
       if (kind === "pool" && poolCount >= 2) kind = "parterre";
       if (kind === "pool") poolCount++;
       const P = (s, t) => v.at(s, t);
@@ -504,6 +532,13 @@ export function createGarden(renderer, { touch }) {
       addTree(x, z, 1 + r() * 0.6 + d / 70, d > 40);
       n++;
     }
+    // And far off, a ring of woods on the horizon for the upper floors to look across to.
+    for (let tries = 0, n = 0; tries < 3000 && n < (touch ? 70 : 160); tries++) {
+      const a = r() * Math.PI * 2, d = 85 + r() * 60;
+      const x = cx + Math.cos(a) * (W / 2 + d), z = cz + Math.sin(a) * (D / 2 + d);
+      addTree(x, z, 1.6 + r() * 0.8, true);
+      n++;
+    }
     for (let tries = 0, n = 0; tries < 400 && n < 10; tries++) {
       const x = cx + (r() * 2 - 1) * (W / 2 + R0), z = cz + (r() * 2 - 1) * (D / 2 + R0);
       const dx = Math.max(0, Math.abs(x - cx) - W / 2), dz = Math.max(0, Math.abs(z - cz) - D / 2);
@@ -533,9 +568,8 @@ export function createGarden(renderer, { touch }) {
       return new THREE.Vector3(x, 1.8, z);
     });
 
-    // The building itself, unseen, so it shades the terrace from the moon.
-    for (const b of floor.walls) geos.hidden.push(box(b.x1 - b.x0, b.y1 - b.y0, b.z1 - b.z0, (b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2, (b.z0 + b.z1) / 2));
-    for (const c of cells) geos.hidden.push(box(c.x1 - c.x0, 0.3, c.z1 - c.z0, (c.x0 + c.x1) / 2, height + 0.15, (c.z0 + c.z1) / 2));
+    // The building itself, all its storeys, unseen, so it shades the garden from the moon.
+    for (const c of cells) geos.hidden.push(box(c.x1 - c.x0, top, c.z1 - c.z0, (c.x0 + c.x1) / 2, top / 2, (c.z0 + c.z1) / 2));
 
     const castOn = new Set(["hedge", "stone", "iron", "bark", "hidden"]), receiveOn = new Set(["lawn", "gravel", "paving", "hedge", "stone", "water"]);
     for (const [k, list] of Object.entries(geos)) {
@@ -595,8 +629,8 @@ export function createGarden(renderer, { touch }) {
     // Aim the moon's shadows over the whole garden.
     const ext = Math.max(W, D) / 2 + 60;
     moon.target.position.set(cx, 0, cz);
-    moon.position.set(cx, 0, cz).addScaledVector(MOON_DIR, 120);
-    Object.assign(moon.shadow.camera, { left: -ext, right: ext, top: ext, bottom: -ext, near: 1, far: 260 });
+    moon.position.set(cx, 0, cz).addScaledVector(MOON_DIR, 160);
+    Object.assign(moon.shadow.camera, { left: -ext, right: ext, top: ext, bottom: -ext, near: 1, far: 340 });
     moon.shadow.camera.updateProjectionMatrix();
     moon.shadow.needsUpdate = true;
   }
@@ -615,5 +649,12 @@ export function createGarden(renderer, { touch }) {
     for (const g of glows) { g.uniforms.uTime.value = t; g.uniforms.uScale.value = pxScale; g.uniforms.uFog.value = scene.fog.density; }
   }
 
-  return { scene, build, focus, update };
+  // Put the garden below the floor you're on (metres from the ground floor up to it).
+  // The mist thins a little with height, so the upper floors see out across it.
+  function setLevel(elevation) {
+    world.position.y = -elevation;
+    scene.fog.density = Math.max(0.0115, 0.016 - 0.000125 * elevation);
+  }
+
+  return { scene, build, setLevel, focus, update };
 }

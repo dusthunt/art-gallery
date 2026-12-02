@@ -12,7 +12,8 @@ Wikidata records it.
 It is night. Rooms on the building's edge have a tall window onto a moonlit
 garden (one vista per window: a cypress allée, a reflecting pool, a parterre or
 a specimen tree, with lanterns and fireflies), and the moon throws the window's
-glazing bars across the floor. Inside, the works are lit by their own spots on
+glazing bars across the floor. It is one garden around the whole building, so
+from the upper floors you look down on it and out over the woods. Inside, the works are lit by their own spots on
 the ceiling track; the room has a soft wash from its lay-light, a little warm
 spill, and the floor's satin finish catches all of it. If frames come in slow,
 the renderer draws fewer pixels (down to 0.75 per screen pixel) until it keeps up.

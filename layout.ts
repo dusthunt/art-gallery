@@ -43,12 +43,13 @@ export type Floor = {
   spawn: { x: number; z: number; yaw: number };
   size: { w: number; d: number };
 };
-export type Museum = { generatedAt?: string; height: number; floors: Floor[] };
+export type Museum = { generatedAt?: string; height: number; storey: number; floors: Floor[] };
 
 type Face = "N" | "E" | "S" | "W";
 
 export const CELL_W = 12, CELL_D = 10;    // room grid, metres (outer, wall centre to wall centre)
 export const WALL_T = 0.3, HEIGHT = 4.6;
+export const STOREY = 5.2;                // floor to floor: the room's height plus the slab between floors
 export const COLS = 4, ROWS = 3;
 const MAX_CELLS = COLS * ROWS;
 const DOOR_W = 2.2, DOOR_H = 3.0;
@@ -355,9 +356,10 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
     const s = face(lobbyHall, "S");
     hang(lobby.floor, lobbyHall, featured, fr, "S", s.len / 2);
   }
-  { // Two windows onto the garden, either side of it.
-    const s = face(lobbyHall, "S");
-    lobby.windows.set(lobbyHall.id, [{ face: "S", at: s.len / 2 - 3.4, w: WIN_W }, { face: "S", at: s.len / 2 + 3.4, w: WIN_W }]);
+  { // Two windows onto the garden, either side of the plaque on the north wall. (The south wall
+    // backs onto the rest of the building, which the floors above stand over.)
+    const n = face(lobbyHall, "N");
+    lobby.windows.set(lobbyHall.id, [{ face: "N", at: n.len / 2 - 3.4, w: WIN_W }, { face: "N", at: n.len / 2 + 3.4, w: WIN_W }]);
   }
 
   // ── Galleries ──
@@ -437,5 +439,5 @@ export function layoutMuseum(works: Work[], artists: { name: string; life: strin
       return `${f0 === f1 ? `Floor ${f0}` : `Floors ${f0}–${f1}`}    ${a.name}${a.life ? `  (${a.life})` : ""}`;
     })], 0.9));
 
-  return { height: HEIGHT, floors };
+  return { height: HEIGHT, storey: STOREY, floors };
 }
